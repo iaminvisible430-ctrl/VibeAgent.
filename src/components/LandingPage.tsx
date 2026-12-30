@@ -1063,7 +1063,7 @@ export function LandingPage({
                 </h2>
               </div>
               <p className="text-sm text-zinc-600 dark:text-zinc-400 max-w-sm">
-                Select any language to preview how Mahmud&apos;s Agent responds—attaching a real
+                Select any language to preview how your VibeAgent responds—attaching a real
                 identity photo automatically with zero extra LLM calls.
               </p>
             </div>
@@ -1130,7 +1130,7 @@ export function LandingPage({
                     <div className="max-w-[92%] ml-auto rounded-2xl rounded-tr-sm bg-[#DCFCE7] dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800/70 px-4 py-3.5 text-[#063724] dark:text-emerald-100">
                       {currentLang.reply}
                       <div className="mt-2.5 pt-2 border-t border-emerald-300/60 dark:border-emerald-800/60 text-xs text-emerald-800 dark:text-emerald-300">
-                        Random Mahmud Nil identity photo attached automatically
+                        Configured agent identity photo attached automatically
                       </div>
                     </div>
                   </motion.div>

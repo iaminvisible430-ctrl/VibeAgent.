@@ -6,6 +6,11 @@ export interface GreetingTemplates {
   questionGreetingPrefix: string;
 }
 
+export interface GreetingOwnerOptions {
+  ownerName?: string;
+  agentIdentity?: string;
+}
+
 export const GREETING_RESPONSES: Record<SupportedGreetingLanguage, GreetingTemplates> = {
   en: {
     fullIntroduction:
@@ -57,12 +62,71 @@ export const GREETING_RESPONSES: Record<SupportedGreetingLanguage, GreetingTempl
   },
 };
 
+function buildDynamicGreeting(
+  lang: SupportedGreetingLanguage,
+  ownerName: string,
+  agentIdentity: string
+): GreetingTemplates {
+  if (lang === 'bn') {
+    return {
+      fullIntroduction: `আসসালামু আলাইকুম! আমি ${agentIdentity}, ${ownerName}-এর ব্যক্তিগত AI সহকারী। আপনার প্রশ্ন বা আলোচনায় কীভাবে সহযোগিতা করতে পারি?`,
+      subsequentGreeting: `আসসালামু আলাইকুম! আবারও স্বাগতম। ${agentIdentity} বলছি — কীভাবে আপনাকে সাহায্য করতে পারি?`,
+      questionGreetingPrefix: `আসসালামু আলাইকুম! ${agentIdentity} থেকে স্বাগতম — `,
+    };
+  }
+  if (lang === 'ar') {
+    return {
+      fullIntroduction: `مرحباً! أنا ${agentIdentity}، المساعد الذكي المُهيأ وفقاً لتفضيلات ${ownerName}. كيف يمكنني مساعدتك اليوم؟`,
+      subsequentGreeting: `أهلاً بك مجدداً! معك ${agentIdentity}. كيف يمكنني مساعدتك الآن؟`,
+      questionGreetingPrefix: `مرحباً بك! ${agentIdentity} هنا — `,
+    };
+  }
+  if (lang === 'fr') {
+    return {
+      fullIntroduction: `Bonjour ! Je suis ${agentIdentity}, l'assistant IA configuré pour ${ownerName}. Comment puis-je vous aider aujourd'hui ?`,
+      subsequentGreeting: `Bonjour à nouveau ! ${agentIdentity} à votre service. Comment puis-je vous aider ?`,
+      questionGreetingPrefix: `Bonjour ! ${agentIdentity} ici — `,
+    };
+  }
+  if (lang === 'es') {
+    return {
+      fullIntroduction: `¡Hola! Soy ${agentIdentity}, el asistente de IA configurado para ${ownerName}. ¿En qué puedo ayudarte hoy?`,
+      subsequentGreeting: `¡Hola de nuevo! ${agentIdentity} a tu disposición. ¿Cómo puedo ayudarte?`,
+      questionGreetingPrefix: `¡Hola! ${agentIdentity} aquí — `,
+    };
+  }
+  if (lang === 'de') {
+    return {
+      fullIntroduction: `Guten Tag! Ich bin ${agentIdentity}, der KI-Assistent von ${ownerName}. Wie kann ich Ihnen heute helfen?`,
+      subsequentGreeting: `Hallo nochmals! ${agentIdentity} hier. Wie kann ich behilflich sein?`,
+      questionGreetingPrefix: `Guten Tag! ${agentIdentity} hier — `,
+    };
+  }
+  return {
+    fullIntroduction: `Hello there! Greetings. I'm ${agentIdentity}, an AI assistant configured around ${ownerName}'s communication preferences. How may I help you today?`,
+    subsequentGreeting: `Hello again! ${agentIdentity} here. How can I assist you right now?`,
+    questionGreetingPrefix: `Hello! Greetings. ${agentIdentity} here — `,
+  };
+}
+
 export function getGreetingResponse(
   lang: SupportedGreetingLanguage,
   isFirstGreeting: boolean,
-  hasQuestion: boolean
+  hasQuestion: boolean,
+  ownerOpts?: GreetingOwnerOptions
 ): string {
-  const templates = GREETING_RESPONSES[lang] || GREETING_RESPONSES.en;
+  const customOwner = ownerOpts?.ownerName?.trim();
+  const isDefaultOwner =
+    !customOwner || customOwner.toLowerCase().includes('mahmud');
+
+  const templates = isDefaultOwner
+    ? GREETING_RESPONSES[lang] || GREETING_RESPONSES.en
+    : buildDynamicGreeting(
+        lang,
+        customOwner,
+        ownerOpts?.agentIdentity?.trim() || `${customOwner}'s AI Agent`
+      );
+
   if (hasQuestion) {
     return templates.questionGreetingPrefix;
   }

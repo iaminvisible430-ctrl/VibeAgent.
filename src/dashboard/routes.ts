@@ -1568,14 +1568,26 @@ dashboardRouter.delete('/history', (req: Request, res: Response) => {
   res.json({ success: true, message: 'Conversation history cleared.' });
 });
 
-// 10. Identity Images API (lightweight metadata + direct binary image streaming)
+// 10. Identity Images API (account/person scoping, metadata, binary streaming & uploads)
 dashboardRouter.get('/identity/images', (req: Request, res: Response) => {
+  const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
+  const ownerName = typeof req.query.ownerName === 'string' ? req.query.ownerName : undefined;
+  const includeBuiltIn = req.query.includeBuiltIn === '1' || req.query.includeBuiltIn === 'true';
   const includeInline = req.query.inline === '1';
-  const images = imageRegistry.getAvailableImages().map((img) => ({
+
+  const scoped = imageRegistry.getImagesForAccount({ accountId, ownerName, includeBuiltIn });
+  const images = scoped.map((img) => ({
     filename: img.filename,
     relativePath: img.relativePath,
     sizeBytes: img.sizeBytes,
     mimeType: img.mimeType,
+    accountId: img.accountId,
+    personName: img.personName,
+    personPhone: img.personPhone,
+    targetJid: img.targetJid,
+    caption: img.caption,
+    uploadedAt: img.uploadedAt,
+    isBuiltIn: img.isBuiltIn,
     url: `/api/identity/images/${encodeURIComponent(img.filename)}`,
     ...(includeInline ? { dataUrl: imageRegistry.getImageDataUrl(img.filename) } : {}),
   }));
@@ -1585,6 +1597,78 @@ dashboardRouter.get('/identity/images', (req: Request, res: Response) => {
     lastSelected: imageRegistry.getLastSelected(),
     images,
   });
+});
+
+dashboardRouter.post('/identity/images', (req: Request, res: Response) => {
+  const { dataUrl, originalFilename, accountId, personName, personPhone, targetJid, caption } = req.body ?? {};
+  if (!dataUrl || typeof dataUrl !== 'string') {
+    res.status(400).json({ error: 'Image dataUrl is required.' });
+    return;
+  }
+  if (!personName || typeof personName !== 'string' || !personName.trim()) {
+    res.status(400).json({ error: 'Person name is required.' });
+    return;
+  }
+
+  try {
+    const uploaded = imageRegistry.addUploadedImage({
+      dataUrl,
+      originalFilename,
+      accountId,
+      personName,
+      personPhone,
+      targetJid,
+      caption,
+    });
+
+    agentStore.log(
+      'persona',
+      'info',
+      `IDENTITY_IMAGE_UPLOADED: Added photo for "${uploaded.personName}" (${Math.round(uploaded.sizeBytes / 1024)} KB, ${uploaded.filename}).`
+    );
+
+    res.status(201).json({
+      success: true,
+      image: {
+        ...uploaded,
+        url: `/api/identity/images/${encodeURIComponent(uploaded.filename)}`,
+      },
+      images: imageRegistry.getAvailableImages().map((img) => ({
+        ...img,
+        url: `/api/identity/images/${encodeURIComponent(img.filename)}`,
+      })),
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: redactText(err.message || 'Failed to upload image.') });
+  }
+});
+
+dashboardRouter.patch('/identity/images/:filename', (req: Request, res: Response) => {
+  const { filename } = req.params;
+  const patch = req.body ?? {};
+  const updated = imageRegistry.updateImageAssignment(filename, patch);
+  if (!updated) {
+    res.status(404).json({ error: 'Identity image not found.' });
+    return;
+  }
+  res.json({
+    success: true,
+    image: {
+      ...updated,
+      url: `/api/identity/images/${encodeURIComponent(updated.filename)}`,
+    },
+  });
+});
+
+dashboardRouter.delete('/identity/images/:filename', (req: Request, res: Response) => {
+  const { filename } = req.params;
+  const ok = imageRegistry.removeUploadedImage(filename);
+  if (!ok) {
+    res.status(404).json({ error: 'Identity image not found or cannot delete built-in sample.' });
+    return;
+  }
+  agentStore.log('persona', 'info', `IDENTITY_IMAGE_DELETED: Removed image ${filename}.`);
+  res.json({ success: true });
 });
 
 dashboardRouter.get('/identity/images/:filename', (req: Request, res: Response) => {
@@ -1603,16 +1687,20 @@ dashboardRouter.get('/identity/images/:filename', (req: Request, res: Response) 
 
 // 11. Greetings & Identity Previews
 dashboardRouter.get('/greetings/preview', (req: Request, res: Response) => {
+  const ownerName = typeof req.query.ownerName === 'string' ? req.query.ownerName : undefined;
+  const agentIdentity = typeof req.query.agentIdentity === 'string' ? req.query.agentIdentity : undefined;
+  const ownerOpts = ownerName || agentIdentity ? { ownerName, agentIdentity } : undefined;
+
   res.json({
     english: {
-      full: getGreetingResponse('en', true, false),
-      subsequent: getGreetingResponse('en', false, false),
-      withQuestion: getGreetingResponse('en', true, true) + "APIs (Application Programming Interfaces) are protocols for software communication...",
+      full: getGreetingResponse('en', true, false, ownerOpts),
+      subsequent: getGreetingResponse('en', false, false, ownerOpts),
+      withQuestion: getGreetingResponse('en', true, true, ownerOpts) + "APIs (Application Programming Interfaces) are protocols for software communication...",
     },
     bengali: {
-      full: getGreetingResponse('bn', true, false),
-      subsequent: getGreetingResponse('bn', false, false),
-      withQuestion: getGreetingResponse('bn', true, true) + "API হলো সফটওয়্যার মডিউলসমূহের মধ্যে যোগাযোগের নিয়মাবলী...",
+      full: getGreetingResponse('bn', true, false, ownerOpts),
+      subsequent: getGreetingResponse('bn', false, false, ownerOpts),
+      withQuestion: getGreetingResponse('bn', true, true, ownerOpts) + "API হলো সফটওয়্যার মডিউলসমূহের মধ্যে যোগাযোগের নিয়মাবলী...",
     },
   });
 });

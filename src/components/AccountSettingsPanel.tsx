@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Settings, Trash2 } from 'lucide-react';
-import type { VibeAccount } from '../lib/types.ts';
+import type { VibeAccount, WhatsAppDirectory } from '../lib/types.ts';
 import type { UpdateVibeAccountPatch } from '../lib/accountsService.ts';
 import { AIProviderCard, type ProviderStatusInfo } from './AIProviderCard.tsx';
 import { IdentityGreetingCard } from './IdentityGreetingCard.tsx';
@@ -8,6 +8,7 @@ import { IdentityGreetingCard } from './IdentityGreetingCard.tsx';
 interface AccountSettingsPanelProps {
   account: VibeAccount;
   provider: ProviderStatusInfo;
+  whatsappDirectory?: WhatsAppDirectory;
   personaSummary: {
     name: string;
     owner: string;
@@ -24,6 +25,7 @@ interface AccountSettingsPanelProps {
 export function AccountSettingsPanel({
   account,
   provider,
+  whatsappDirectory,
   personaSummary,
   onProviderUpdated,
   onUpdateAccount,
@@ -242,7 +244,11 @@ export function AccountSettingsPanel({
         }}
       />
 
-      <IdentityGreetingCard persona={personaSummary} />
+      <IdentityGreetingCard
+        persona={personaSummary}
+        account={account}
+        whatsappDirectory={whatsappDirectory}
+      />
     </div>
   );
 }

@@ -110,6 +110,13 @@ export class AgentStateStore {
   public isEmergencyStop = false;
   public isAutoReplyEnabled = true;
   public isReceiveOnlyMode = false;
+  public isHomeworkBot880Active = false;
+  public activeAccountContext: {
+    accountId?: string;
+    accountName?: string;
+    ownerDisplayName?: string;
+    phoneNumber?: string;
+  } | null = null;
   public autoResumeAt: number | null = null;
 
   public logs: LogEntry[] = [];
@@ -224,8 +231,10 @@ export class AgentStateStore {
           if (d && d.jid) this.directory.set(d.jid, d);
         }
       }
+      const preset880Ids = new Set(DEFAULT_8801938463001_WORKFLOWS.map((p) => p.id));
       if (Array.isArray(parsed.workflows)) {
-        this.workflows = parsed.workflows;
+        // Never expose +8801938463001 homework presets on boot until an account with that number activates them
+        this.workflows = parsed.workflows.filter((w) => !preset880Ids.has(w.id));
       }
       if (Array.isArray(parsed.workflowEntries)) {
         this.workflowEntries = parsed.workflowEntries.slice(0, MAX_WORKFLOW_ENTRIES);
@@ -539,13 +548,27 @@ export class AgentStateStore {
     return true;
   }
 
-  public syncHomeworkBot880AccountState(active: boolean): {
+  public syncHomeworkBot880AccountState(
+    active: boolean,
+    accountCtx?: {
+      accountId?: string;
+      accountName?: string;
+      ownerDisplayName?: string;
+      phoneNumber?: string;
+    } | null
+  ): {
     active: boolean;
     isReceiveOnlyMode: boolean;
     workflows: CustomWorkflow[];
+    workflowEntries: WorkflowEntry[];
+    savedNotes: SavedNoteItem[];
   } {
     const presetIds = new Set(DEFAULT_8801938463001_WORKFLOWS.map((p) => p.id));
     let changed = false;
+    this.isHomeworkBot880Active = active;
+    if (accountCtx !== undefined) {
+      this.activeAccountContext = accountCtx;
+    }
 
     if (active) {
       for (const preset of DEFAULT_8801938463001_WORKFLOWS) {
@@ -573,17 +596,41 @@ export class AgentStateStore {
       }
     }
 
+    const visibleWorkflows = this.getVisibleWorkflows();
+    const visibleEntries = this.getVisibleWorkflowEntries();
+    const visibleNotes = this.getVisibleSavedNotes();
+
     if (changed) {
       this.persistNow();
-      this.events.emit('workflow', { action: 'sync', workflows: this.workflows });
+      this.events.emit('workflow', { action: 'sync', workflows: visibleWorkflows });
       this.emitAutomationState();
     }
 
     return {
       active,
       isReceiveOnlyMode: this.isReceiveOnlyMode,
-      workflows: this.workflows,
+      workflows: visibleWorkflows,
+      workflowEntries: visibleEntries,
+      savedNotes: visibleNotes,
     };
+  }
+
+  public getVisibleWorkflows(): CustomWorkflow[] {
+    if (this.isHomeworkBot880Active) return this.workflows;
+    const presetIds = new Set(DEFAULT_8801938463001_WORKFLOWS.map((p) => p.id));
+    return this.workflows.filter((w) => !presetIds.has(w.id) && w.pattern !== 'homework');
+  }
+
+  public getVisibleWorkflowEntries(): WorkflowEntry[] {
+    if (this.isHomeworkBot880Active) return this.workflowEntries;
+    return this.workflowEntries.filter(
+      (e) => e.pattern !== 'homework' && e.workflowId !== 'wf_hw_8801938463001'
+    );
+  }
+
+  public getVisibleSavedNotes(): SavedNoteItem[] {
+    if (this.isHomeworkBot880Active) return this.savedNotes;
+    return this.savedNotes.filter((n) => n.id !== 'note_welcome_8801938463001');
   }
 
   public upsertNote(input: {

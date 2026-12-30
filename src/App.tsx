@@ -1758,6 +1758,7 @@ export default function App() {
             <AccountSettingsPanel
               account={activeAccount}
               provider={statusData.provider}
+              whatsappDirectory={whatsappDirectory}
               personaSummary={statusData.persona}
               onProviderUpdated={fetchStatus}
               onUpdateAccount={handleUpdateActiveAccount}

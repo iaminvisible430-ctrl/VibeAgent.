@@ -309,7 +309,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'list_identity_images',
-    description: 'List available identity disclosure image filenames and metadata.',
+    description: 'List available identity disclosure image filenames and per-person metadata.',
     requiredScope: 'mcp:read',
     accessibilityTier: 'read',
     category: 'Dashboard & Status',
@@ -320,6 +320,12 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         filename: img.filename,
         sizeBytes: img.sizeBytes,
         mimeType: img.mimeType,
+        accountId: img.accountId,
+        personName: img.personName,
+        personPhone: img.personPhone,
+        targetJid: img.targetJid,
+        caption: img.caption,
+        isBuiltIn: img.isBuiltIn,
         url: `/api/identity/images/${encodeURIComponent(img.filename)}`,
       }));
       return {

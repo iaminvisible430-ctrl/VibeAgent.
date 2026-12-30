@@ -19,9 +19,9 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || agentStore.appConfig.server.port || 3000;
   const HOST = agentStore.appConfig.server.host || '0.0.0.0';
 
-  // Body parsing with safe size limit
-  app.use(express.json({ limit: '512kb' }));
-  app.use(express.urlencoded({ extended: true, limit: '512kb' }));
+  // Body parsing with safe size limit (supports base64 image uploads up to 5 MB binary)
+  app.use(express.json({ limit: '8mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '8mb' }));
 
   // Dashboard API authentication
   const authMiddleware = createAuthMiddleware(
