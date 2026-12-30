@@ -647,21 +647,20 @@ mcpDashboardRouter.post('/oauth/approve', async (req: Request, res: Response) =>
   const headerToken = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
   const idToken = headerToken || (typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '');
 
-  const body = req.body ?? {};
-  let verifiedUser: { uid: string; email: string; name: string } = {
-    uid: String(body.ownerUid || 'vibe_workspace_owner').trim().slice(0, 80) || 'vibe_workspace_owner',
-    email: String(body.ownerEmail || 'owner@vibeagent.local').trim().slice(0, 160),
-    name: String(body.ownerName || 'Workspace Owner').trim().slice(0, 80),
-  };
-
-  if (idToken) {
-    try {
-      verifiedUser = await verifyFirebaseIdToken(idToken);
-    } catch (err: any) {
-      res.status(401).json({ error: redactText(err?.message || 'Invalid authorization token.') });
-      return;
-    }
+  if (!idToken) {
+    res.status(401).json({ error: 'Authentication required. Sign in with Google to authorize an MCP client.' });
+    return;
   }
+
+  let verifiedUser: { uid: string; email: string; name: string };
+  try {
+    verifiedUser = await verifyFirebaseIdToken(idToken);
+  } catch (err: any) {
+    res.status(401).json({ error: redactText(err?.message || 'Invalid Firebase ID token.') });
+    return;
+  }
+
+  const body = req.body ?? {};
   const clientId = String(body.clientId || PLAYGROUND_CLIENT_ID).trim();
   const redirectUri = String(body.redirectUri || '').trim();
   const codeChallenge = String(body.codeChallenge || '').trim();

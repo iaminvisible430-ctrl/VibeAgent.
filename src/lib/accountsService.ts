@@ -1,4 +1,29 @@
 import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+import {
+  isLeakedLegacy8801782242874Log,
+  isLeakedLegacy8801782242874Message,
+  isTestStubEntry,
+  isTestStubLog,
+  LEGACY_SHARED_SESSION_PHONE,
+  sanitizeDbState,
+} from './isolation.ts';
+import {
   CLIENT_DEFAULT_880_WORKFLOWS,
   HOMEWORK_BOT_PHONE,
   phonesMatch,
@@ -10,435 +35,32 @@ import {
   type ContactRule,
   type CreateVibeAccountInput,
   type CustomWorkflow,
+  type HoldCategory,
   type LogLevel,
   type MessageDirection,
   type MessageStatus,
   type VibeAccount,
-  type VibeUserProfile,
   type WhatsAppLinkStatus,
   type WorkflowEntry,
   type WorkflowEntryStatus,
 } from './types.ts';
 
+export { sanitizeDbState };
 export type Unsubscribe = () => void;
 
-export interface LocalWorkspaceUserInput {
+export interface WorkspaceUserInput {
   uid: string;
-  displayName?: string;
-  email?: string;
-  photoURL?: string;
+  displayName?: string | null;
+  email?: string | null;
+  photoURL?: string | null;
 }
 
-interface LocalDbState {
-  users: Record<string, VibeUserProfile>;
-  accounts: Record<string, VibeAccount>;
-  messages: Record<string, Record<string, AccountMessage>>;
-  logs: Record<string, Record<string, AccountLog>>;
-  contactRules: Record<string, Record<string, ContactRule>>;
-  workflows: Record<string, Record<string, CustomWorkflow & { ownerId?: string }>>;
-  workflowEntries: Record<string, Record<string, WorkflowEntry & { ownerId?: string }>>;
-  notes: Record<string, Record<string, AccountNote>>;
-  deletedAccountIds?: Record<string, number>;
-}
-
-const LOCAL_DB_STORAGE_KEY = 'vibeagent_local_db_v1';
-const LEGACY_SHARED_SESSION_PHONE = '8801782242874';
-
-function createEmptyDb(): LocalDbState {
-  return {
-    users: {},
-    accounts: {},
-    messages: {},
-    logs: {},
-    contactRules: {},
-    workflows: {},
-    workflowEntries: {},
-    notes: {},
-    deletedAccountIds: {},
-  };
-}
-
-let memoryDb: LocalDbState | null = null;
-const topicListeners = new Map<string, Set<() => void>>();
-let serverHydrationPromise: Promise<void> | null = null;
-let serverSaveTimer: ReturnType<typeof setTimeout> | null = null;
-
-function hasLocalStorage(): boolean {
-  try {
-    return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
-  } catch {
-    return false;
-  }
-}
-
-function isBrowserRuntime(): boolean {
-  return typeof window !== 'undefined' && typeof fetch === 'function';
-}
-
-function isTestStubEntry(id: string, entry: Partial<WorkflowEntry>): boolean {
-  if (/WF_E2E_MSG|BOT880_/.test(id)) return true;
-  if (
-    entry.groupName === 'Science Class 10' &&
-    entry.senderName === 'Class Monitor' &&
-    (entry.rawMessage || '').includes('Memorize periodic table groups 1-18')
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function isLeakedLegacy8801782242874Message(msg: Partial<AccountMessage>): boolean {
-  const id = msg.id || '';
-  if (!id.startsWith('srv_msg_')) return false;
-  if (msg.senderName === 'Afrin Ara' || (msg.senderPhone || '').includes('225838205264028')) {
-    return true;
-  }
-  return false;
-}
-
-function isLeakedLegacy8801782242874Log(log: Partial<AccountLog>): boolean {
-  const id = log.id || '';
-  if (!id.startsWith('srv_log_')) return false;
-  const msg = log.message || '';
-  return (
-    msg.includes('Connected to WhatsApp as Mahmud Nil') ||
-    msg.includes('Initializing WhatsApp connection socket') ||
-    msg.includes('VibeAgent WhatsApp engine initialized') ||
-    msg.includes('PERSONA_INITIALIZED') ||
-    msg.includes('WORKFLOW_SAVED: "Important Info Collector"') ||
-    msg.includes('Afrin Ara') ||
-    msg.includes('225838205264028')
-  );
-}
-
-export function sanitizeDbState(parsed: Partial<LocalDbState>): { db: LocalDbState; mutated: boolean } {
-  let mutated = false;
-  const deletedAccountIds: Record<string, number> = { ...(parsed.deletedAccountIds ?? {}) };
-  const accounts: Record<string, VibeAccount> = {};
-  for (const [accId, acc] of Object.entries(parsed.accounts ?? {})) {
-    if (deletedAccountIds[accId]) {
-      mutated = true;
-      continue;
-    }
-    accounts[accId] = acc;
-  }
-
-  const cleanedMessages: LocalDbState['messages'] = {};
-  for (const [accId, map] of Object.entries(parsed.messages ?? {})) {
-    const acc = accounts[accId];
-    const isLegacySessionOwner = Boolean(acc && phonesMatch(acc.phoneNumber, LEGACY_SHARED_SESSION_PHONE));
-    const nextMap: Record<string, AccountMessage> = {};
-    let removedFromAcc = false;
-    for (const [msgId, msg] of Object.entries(map ?? {})) {
-      if (!isLegacySessionOwner && isLeakedLegacy8801782242874Message({ ...msg, id: msgId })) {
-        mutated = true;
-        removedFromAcc = true;
-        continue;
-      }
-      nextMap[msgId] = msg;
-    }
-    cleanedMessages[accId] = nextMap;
-
-    if (removedFromAcc && acc) {
-      const remaining = Object.values(nextMap);
-      acc.queriesCount = remaining.length;
-      acc.receivedCount = remaining.filter((m) => m.direction === 'received').length;
-      acc.sentCount = remaining.filter((m) => m.direction === 'sent').length;
-      acc.heldCount = remaining.filter((m) => m.direction === 'held' && m.status === 'held').length;
-    }
-  }
-
-  const cleanedEntries: LocalDbState['workflowEntries'] = {};
-  for (const [accId, map] of Object.entries(parsed.workflowEntries ?? {})) {
-    const nextMap: Record<string, WorkflowEntry & { ownerId?: string }> = {};
-    for (const [entryId, entry] of Object.entries(map ?? {})) {
-      if (isTestStubEntry(entryId, entry)) {
-        mutated = true;
-        continue;
-      }
-      nextMap[entryId] = entry;
-    }
-    cleanedEntries[accId] = nextMap;
-  }
-
-  const cleanedLogs: LocalDbState['logs'] = {};
-  for (const [accId, map] of Object.entries(parsed.logs ?? {})) {
-    const acc = accounts[accId];
-    const isLegacySessionOwner = Boolean(acc && phonesMatch(acc.phoneNumber, LEGACY_SHARED_SESSION_PHONE));
-    const nextMap: Record<string, AccountLog> = {};
-    for (const [logId, log] of Object.entries(map ?? {})) {
-      if (
-        /Science Homework Watcher|Science Class 10|HSC Science 2026|Claude Desktop Test Client/.test(
-          log?.message || ''
-        )
-      ) {
-        mutated = true;
-        continue;
-      }
-      if (!isLegacySessionOwner && isLeakedLegacy8801782242874Log({ ...log, id: logId })) {
-        mutated = true;
-        continue;
-      }
-      nextMap[logId] = log;
-    }
-    cleanedLogs[accId] = nextMap;
-  }
-
-  return {
-    db: {
-      users: parsed.users ?? {},
-      accounts,
-      messages: cleanedMessages,
-      logs: cleanedLogs,
-      contactRules: parsed.contactRules ?? {},
-      workflows: parsed.workflows ?? {},
-      workflowEntries: cleanedEntries,
-      notes: parsed.notes ?? {},
-      deletedAccountIds,
-    },
-    mutated,
-  };
-}
-
-function mergeRecordByUpdatedAt<T extends { updatedAt?: unknown; createdAt?: unknown }>(
-  base: Record<string, T>,
-  incoming: Record<string, T>
-): Record<string, T> {
-  const merged: Record<string, T> = { ...base };
-  for (const [id, item] of Object.entries(incoming)) {
-    const existing = merged[id];
-    if (!existing) {
-      merged[id] = item;
-      continue;
-    }
-    const existingTs = Math.max(timestampToMillis(existing.updatedAt), timestampToMillis(existing.createdAt));
-    const incomingTs = Math.max(timestampToMillis(item.updatedAt), timestampToMillis(item.createdAt));
-    if (incomingTs > existingTs) {
-      merged[id] = item;
-    }
-  }
-  return merged;
-}
-
-function mergeNestedByAccount<T extends { updatedAt?: unknown; createdAt?: unknown; capturedAt?: number }>(
-  base: Record<string, Record<string, T>>,
-  incoming: Record<string, Record<string, T>>,
-  deletedAccounts: Record<string, number>
-): Record<string, Record<string, T>> {
-  const accIds = new Set([...Object.keys(base), ...Object.keys(incoming)]);
-  const out: Record<string, Record<string, T>> = {};
-  for (const accId of accIds) {
-    if (deletedAccounts[accId]) continue;
-    const baseMap = base[accId] ?? {};
-    const incMap = incoming[accId] ?? {};
-    const mergedMap: Record<string, T> = { ...baseMap };
-    for (const [recId, item] of Object.entries(incMap)) {
-      const existing = mergedMap[recId];
-      if (!existing) {
-        mergedMap[recId] = item;
-        continue;
-      }
-      const existingTs = Math.max(
-        timestampToMillis(existing.updatedAt),
-        timestampToMillis(existing.createdAt),
-        Number(existing.capturedAt || 0)
-      );
-      const incomingTs = Math.max(
-        timestampToMillis(item.updatedAt),
-        timestampToMillis(item.createdAt),
-        Number(item.capturedAt || 0)
-      );
-      if (incomingTs > existingTs) {
-        mergedMap[recId] = item;
-      }
-    }
-    out[accId] = mergedMap;
-  }
-  return out;
-}
-
-function mergeDbStates(serverDb: LocalDbState, localDb: LocalDbState): LocalDbState {
-  const deletedAccountIds: Record<string, number> = {
-    ...(serverDb.deletedAccountIds ?? {}),
-    ...(localDb.deletedAccountIds ?? {}),
-  };
-  const mergedAccountsRaw = mergeRecordByUpdatedAt(serverDb.accounts, localDb.accounts);
-  const accounts: Record<string, VibeAccount> = {};
-  for (const [id, acc] of Object.entries(mergedAccountsRaw)) {
-    if (!deletedAccountIds[id]) accounts[id] = acc;
-  }
-
-  return sanitizeDbState({
-    users: mergeRecordByUpdatedAt(serverDb.users, localDb.users),
-    accounts,
-    messages: mergeNestedByAccount(serverDb.messages, localDb.messages, deletedAccountIds),
-    logs: mergeNestedByAccount(serverDb.logs, localDb.logs, deletedAccountIds),
-    contactRules: mergeNestedByAccount(serverDb.contactRules, localDb.contactRules, deletedAccountIds),
-    workflows: mergeNestedByAccount(serverDb.workflows, localDb.workflows, deletedAccountIds),
-    workflowEntries: mergeNestedByAccount(serverDb.workflowEntries, localDb.workflowEntries, deletedAccountIds),
-    notes: mergeNestedByAccount(serverDb.notes, localDb.notes, deletedAccountIds),
-    deletedAccountIds,
-  }).db;
-}
-
-async function persistDbToServer(db: LocalDbState): Promise<void> {
-  if (!isBrowserRuntime()) return;
-  try {
-    await fetch('/api/workspace/db', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ db }),
-      keepalive: true,
-    });
-  } catch {
-    // Ignore transient network errors; localStorage retains the state
-  }
-}
-
-function scheduleServerPersist(db: LocalDbState): void {
-  if (!isBrowserRuntime()) return;
-  if (serverSaveTimer) clearTimeout(serverSaveTimer);
-  serverSaveTimer = setTimeout(() => {
-    serverSaveTimer = null;
-    void persistDbToServer(db);
-  }, 120);
-}
-
-function ensureServerHydrated(): void {
-  if (!isBrowserRuntime() || serverHydrationPromise) return;
-  serverHydrationPromise = (async () => {
-    try {
-      const resp = await fetch('/api/workspace/db');
-      if (!resp.ok) return;
-      const payload = (await resp.json()) as { exists?: boolean; db?: Partial<LocalDbState> | null };
-      const localCurrent = readDb();
-
-      if (payload?.exists && payload.db) {
-        const sanitizedServer = sanitizeDbState(payload.db).db;
-        const merged = mergeDbStates(sanitizedServer, localCurrent);
-        memoryDb = merged;
-        if (hasLocalStorage()) {
-          try {
-            window.localStorage.setItem(LOCAL_DB_STORAGE_KEY, JSON.stringify(merged));
-          } catch {
-            // Ignore quota errors
-          }
-        }
-        notifyAllTopics();
-        // Push merged diff back if local had newer or extra items
-        if (JSON.stringify(merged) !== JSON.stringify(sanitizedServer)) {
-          void persistDbToServer(merged);
-        }
-      } else if (
-        Object.keys(localCurrent.accounts).length > 0 ||
-        Object.keys(localCurrent.users).length > 0
-      ) {
-        await persistDbToServer(localCurrent);
-      }
-    } catch {
-      // Offline / static hosting fallback uses localStorage cleanly
-    }
-  })();
-}
-
-function readDb(): LocalDbState {
-  ensureServerHydrated();
-  if (memoryDb) {
-    return memoryDb;
-  }
-  if (hasLocalStorage()) {
-    try {
-      const raw = window.localStorage.getItem(LOCAL_DB_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<LocalDbState>;
-        const { db, mutated } = sanitizeDbState(parsed);
-        memoryDb = db;
-        if (mutated) {
-          writeDb(db);
-        }
-        return memoryDb;
-      }
-    } catch {
-      // Fall back to memoryDb if JSON parsing fails
-    }
-  }
-  if (!memoryDb) {
-    memoryDb = createEmptyDb();
-  }
-  return memoryDb;
-}
-
-function writeDb(db: LocalDbState, immediateServerSync = false): void {
-  memoryDb = db;
-  if (hasLocalStorage()) {
-    try {
-      window.localStorage.setItem(LOCAL_DB_STORAGE_KEY, JSON.stringify(db));
-    } catch {
-      // Ignore quota errors in restricted environments
-    }
-  }
-  if (immediateServerSync) {
-    if (serverSaveTimer) {
-      clearTimeout(serverSaveTimer);
-      serverSaveTimer = null;
-    }
-    void persistDbToServer(db);
-  } else {
-    scheduleServerPersist(db);
-  }
-}
-
-function notifyTopic(topic: string): void {
-  const listeners = topicListeners.get(topic);
-  if (!listeners) return;
-  for (const fn of Array.from(listeners)) {
-    try {
-      fn();
-    } catch {
-      // Isolate subscriber errors
-    }
-  }
-}
-
-function notifyAllTopics(): void {
-  for (const listeners of Array.from(topicListeners.values())) {
-    for (const fn of Array.from(listeners)) {
-      try {
-        fn();
-      } catch {
-        // Isolate subscriber errors
-      }
-    }
-  }
-}
-
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  window.addEventListener('storage', (event) => {
-    if (event.key === LOCAL_DB_STORAGE_KEY) {
-      memoryDb = null;
-      notifyAllTopics();
-    }
-  });
-}
-
-function subscribeTopic(topic: string, emit: () => void): Unsubscribe {
-  let set = topicListeners.get(topic);
-  if (!set) {
-    set = new Set();
-    topicListeners.set(topic, set);
-  }
-  set.add(emit);
-  emit();
-
-  return () => {
-    const current = topicListeners.get(topic);
-    if (!current) return;
-    current.delete(emit);
-    if (current.size === 0) {
-      topicListeners.delete(topic);
-    }
-  };
-}
+const VALID_HOLD_CATEGORIES = new Set<HoldCategory>([
+  'emergency',
+  'financial',
+  'item_request',
+  'sensitive',
+]);
 
 function generateId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -447,9 +69,21 @@ function generateId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function toSafeDocId(raw: string, fallbackPrefix = 'doc'): string {
+  const cleaned = (raw || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const resolved = cleaned || `${fallbackPrefix}_${Date.now()}`;
+  return resolved.slice(0, 120);
+}
+
+function toSafeServerId(raw: string): string {
+  const cleaned = (raw || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `srv_${cleaned || Date.now()}`.slice(0, 120);
+}
+
 function cleanStringList(items: string[], maxItems: number, maxLen: number): string[] {
   const out: string[] = [];
   for (const raw of items) {
+    if (typeof raw !== 'string') continue;
     const trimmed = raw.trim().slice(0, maxLen);
     if (trimmed && !out.includes(trimmed)) {
       out.push(trimmed);
@@ -459,35 +93,70 @@ function cleanStringList(items: string[], maxItems: number, maxLen: number): str
   return out;
 }
 
-function trimMapByTimestamp<T>(
-  map: Record<string, T>,
-  maxItems: number,
-  getTime: (item: T) => number
-): Record<string, T> {
-  const entries = Object.entries(map);
-  if (entries.length <= maxItems) return map;
-  entries.sort((a, b) => getTime(b[1]) - getTime(a[1]));
-  return Object.fromEntries(entries.slice(0, maxItems));
+function nonEmpty(value: string | undefined | null, fallback: string, maxLen: number): string {
+  const cleaned = (value || '').trim().slice(0, maxLen);
+  return cleaned || fallback;
 }
 
-export async function upsertUserProfile(user: LocalWorkspaceUserInput): Promise<void> {
-  const db = readDb();
-  const displayName = (user.displayName || user.email?.split('@')[0] || 'Workspace Owner').slice(0, 80);
-  const email = (user.email || '').slice(0, 160);
-  const photoURL = (user.photoURL || '').slice(0, 500);
-  const existing = db.users[user.uid];
-  const now = Date.now();
+function forwardSnapshotError(
+  err: unknown,
+  op: OperationType,
+  path: string,
+  onError?: (err: Error) => void
+): void {
+  try {
+    handleFirestoreError(err, op, path);
+  } catch (wrapped) {
+    if (onError && wrapped instanceof Error) {
+      onError(wrapped);
+    }
+  }
+}
 
-  db.users[user.uid] = {
-    userId: user.uid,
-    displayName,
-    email,
-    photoURL,
-    plan: 'free',
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
-  };
-  writeDb(db);
+export async function upsertUserProfile(user: WorkspaceUserInput): Promise<void> {
+  const path = `users/${user.uid}`;
+  const userRef = doc(db, 'users', user.uid);
+  const displayName = nonEmpty(user.displayName || user.email?.split('@')[0], 'Workspace Owner', 80);
+  const email = (user.email || '').trim().slice(0, 160);
+  const photoURL = (user.photoURL || '').trim().slice(0, 500);
+
+  let existingSnap;
+  try {
+    existingSnap = await getDoc(userRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  if (existingSnap.exists()) {
+    const existing = existingSnap.data();
+    if (existing.displayName === displayName && (existing.photoURL || '') === photoURL) {
+      return;
+    }
+    try {
+      await updateDoc(userRef, {
+        displayName,
+        photoURL,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+    return;
+  }
+
+  try {
+    await setDoc(userRef, {
+      userId: user.uid,
+      displayName,
+      email,
+      photoURL,
+      plan: 'free',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
 }
 
 export function subscribeUserAccounts(
@@ -495,47 +164,71 @@ export function subscribeUserAccounts(
   onData: (accounts: VibeAccount[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  return subscribeTopic('accounts', () => {
-    try {
-      const db = readDb();
-      const items = Object.values(db.accounts)
-        .filter((acc) => acc.ownerId === ownerId)
-        .map((acc) => ({ ...acc }))
-        .sort((a, b) => timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt))
-        .slice(0, 100);
+  const q = query(collection(db, 'vibeAccounts'), where('ownerId', '==', ownerId), limit(100));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items = snapshot.docs
+        .map((d) => {
+          const data = d.data() as VibeAccount;
+          const pendingNow = d.metadata.hasPendingWrites ? Date.now() : 0;
+          return {
+            ...data,
+            id: d.id,
+            createdAt: data.createdAt ?? pendingNow,
+            updatedAt: data.updatedAt ?? pendingNow,
+          };
+        })
+        .sort(
+          (a, b) =>
+            Math.max(timestampToMillis(b.updatedAt), timestampToMillis(b.createdAt)) -
+            Math.max(timestampToMillis(a.updatedAt), timestampToMillis(a.createdAt))
+        );
       onData(items);
-    } catch (err) {
-      if (onError && err instanceof Error) onError(err);
-    }
-  });
+    },
+    (err) => forwardSnapshotError(err, OperationType.LIST, 'vibeAccounts', onError)
+  );
 }
 
 export async function createVibeAccount(
   ownerId: string,
   input: CreateVibeAccountInput
 ): Promise<VibeAccount> {
-  const db = readDb();
   const accountId = generateId('acc');
+  const logId = generateId('log');
   const now = Date.now();
 
-  const payload: VibeAccount = {
+  const accountName = nonEmpty(input.accountName, 'VibeAgent Account', 80);
+  const ownerDisplayName = nonEmpty(input.ownerDisplayName, 'Account Owner', 80);
+  const phoneNumber = (input.phoneNumber || '').trim().slice(0, 32);
+  const deviceLabel = nonEmpty(input.deviceLabel, 'Primary Device', 60);
+  const agentResponseStyle = (input.agentResponseStyle || '').trim().slice(0, 1200);
+  const permittedAccounts = cleanStringList(input.permittedAccounts || [], 50, 80);
+  const groupHashtags = cleanStringList(input.groupHashtags || [], 15, 40);
+  const permittedGroups = cleanStringList(input.permittedGroups || [], 50, 80);
+  const customInstructions = (input.customInstructions || '').trim().slice(0, 2000);
+  const tone = nonEmpty(input.tone, 'friendly and professional', 80);
+  const preferredLanguage = nonEmpty(input.preferredLanguage, 'en', 16);
+  const cooldownSeconds = Math.max(0, Math.min(3600, Math.round(Number(input.cooldownSeconds) || 0)));
+
+  const firestorePayload = {
     id: accountId,
     ownerId,
-    accountName: input.accountName.trim().slice(0, 80),
-    ownerDisplayName: (input.ownerDisplayName.trim() || 'Account Owner').slice(0, 80),
-    phoneNumber: input.phoneNumber.trim().slice(0, 32),
-    deviceLabel: (input.deviceLabel.trim() || 'Primary Device').slice(0, 60),
-    agentResponseStyle: input.agentResponseStyle.trim().slice(0, 1200),
+    accountName,
+    ownerDisplayName,
+    phoneNumber,
+    deviceLabel,
+    agentResponseStyle,
     managementMode: input.managementMode,
     permittedAccountsMode: input.permittedAccountsMode,
-    permittedAccounts: cleanStringList(input.permittedAccounts, 50, 80),
+    permittedAccounts,
     groupMessagesMode: input.groupMessagesMode,
-    groupHashtags: cleanStringList(input.groupHashtags, 15, 40),
-    permittedGroups: cleanStringList(input.permittedGroups, 50, 80),
-    customInstructions: input.customInstructions.trim().slice(0, 2000),
-    tone: (input.tone.trim() || 'friendly and professional').slice(0, 80),
-    preferredLanguage: (input.preferredLanguage.trim() || 'en').slice(0, 16),
-    cooldownSeconds: Math.max(0, Math.min(3600, Math.round(Number(input.cooldownSeconds) || 0))),
+    groupHashtags,
+    permittedGroups,
+    customInstructions,
+    tone,
+    preferredLanguage,
+    cooldownSeconds,
     autoReplyEnabled: true,
     emergencyStop: false,
     whatsappStatus: 'unlinked' as WhatsAppLinkStatus,
@@ -543,29 +236,35 @@ export async function createVibeAccount(
     receivedCount: 0,
     sentCount: 0,
     heldCount: 0,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'vibeAccounts', accountId), firestorePayload);
+  batch.set(doc(db, 'vibeAccounts', accountId, 'logs', logId), {
+    ownerId,
+    accountId,
+    level: 'info',
+    category: 'account',
+    message: `Created VibeAgent account "${accountName}" on device "${deviceLabel}" (${input.managementMode} mode).`.slice(
+      0,
+      500
+    ),
+    createdAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `vibeAccounts/${accountId}`);
+  }
+
+  return {
+    ...firestorePayload,
     createdAt: now,
     updatedAt: now,
   };
-
-  db.accounts[accountId] = payload;
-  const logId = generateId('log');
-  db.logs[accountId] = {
-    ...(db.logs[accountId] ?? {}),
-    [logId]: {
-      id: logId,
-      ownerId,
-      accountId,
-      level: 'info',
-      category: 'account',
-      message: `Created VibeAgent account "${payload.accountName}" on device "${payload.deviceLabel}" (${payload.managementMode} mode).`,
-      createdAt: now,
-    },
-  };
-
-  writeDb(db, true);
-  notifyTopic('accounts');
-  notifyTopic(`account:${accountId}:logs`);
-  return payload;
 }
 
 export type UpdateVibeAccountPatch = Partial<
@@ -598,39 +297,74 @@ export async function updateVibeAccount(
   patch: UpdateVibeAccountPatch,
   logSummary?: string
 ): Promise<void> {
-  const db = readDb();
-  const existing = db.accounts[accountId];
-  if (!existing) return;
-
-  const updated: VibeAccount = {
-    ...existing,
-    updatedAt: Date.now(),
+  const path = `vibeAccounts/${accountId}`;
+  const updatePayload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
   };
 
-  if (patch.accountName !== undefined) updated.accountName = patch.accountName.trim().slice(0, 80);
-  if (patch.ownerDisplayName !== undefined) updated.ownerDisplayName = patch.ownerDisplayName.trim().slice(0, 80);
-  if (patch.phoneNumber !== undefined) updated.phoneNumber = patch.phoneNumber.trim().slice(0, 32);
-  if (patch.deviceLabel !== undefined) updated.deviceLabel = patch.deviceLabel.trim().slice(0, 60);
-  if (patch.agentResponseStyle !== undefined) updated.agentResponseStyle = patch.agentResponseStyle.trim().slice(0, 1200);
-  if (patch.managementMode !== undefined) updated.managementMode = patch.managementMode;
-  if (patch.permittedAccountsMode !== undefined) updated.permittedAccountsMode = patch.permittedAccountsMode;
-  if (patch.permittedAccounts !== undefined) updated.permittedAccounts = cleanStringList(patch.permittedAccounts, 50, 80);
-  if (patch.groupMessagesMode !== undefined) updated.groupMessagesMode = patch.groupMessagesMode;
-  if (patch.groupHashtags !== undefined) updated.groupHashtags = cleanStringList(patch.groupHashtags, 15, 40);
-  if (patch.permittedGroups !== undefined) updated.permittedGroups = cleanStringList(patch.permittedGroups, 50, 80);
-  if (patch.customInstructions !== undefined) updated.customInstructions = patch.customInstructions.trim().slice(0, 2000);
-  if (patch.tone !== undefined) updated.tone = patch.tone.trim().slice(0, 80);
-  if (patch.preferredLanguage !== undefined) updated.preferredLanguage = patch.preferredLanguage.trim().slice(0, 16);
-  if (patch.cooldownSeconds !== undefined) {
-    updated.cooldownSeconds = Math.max(0, Math.min(3600, Math.round(Number(patch.cooldownSeconds) || 0)));
+  if (patch.accountName !== undefined) {
+    updatePayload.accountName = nonEmpty(patch.accountName, 'VibeAgent Account', 80);
   }
-  if (typeof patch.autoReplyEnabled === 'boolean') updated.autoReplyEnabled = patch.autoReplyEnabled;
-  if (typeof patch.emergencyStop === 'boolean') updated.emergencyStop = patch.emergencyStop;
-  if (patch.whatsappStatus !== undefined) updated.whatsappStatus = patch.whatsappStatus;
+  if (patch.ownerDisplayName !== undefined) {
+    updatePayload.ownerDisplayName = nonEmpty(patch.ownerDisplayName, 'Account Owner', 80);
+  }
+  if (patch.phoneNumber !== undefined) {
+    updatePayload.phoneNumber = patch.phoneNumber.trim().slice(0, 32);
+  }
+  if (patch.deviceLabel !== undefined) {
+    updatePayload.deviceLabel = nonEmpty(patch.deviceLabel, 'Primary Device', 60);
+  }
+  if (patch.agentResponseStyle !== undefined) {
+    updatePayload.agentResponseStyle = patch.agentResponseStyle.trim().slice(0, 1200);
+  }
+  if (patch.managementMode !== undefined) {
+    updatePayload.managementMode = patch.managementMode;
+  }
+  if (patch.permittedAccountsMode !== undefined) {
+    updatePayload.permittedAccountsMode = patch.permittedAccountsMode;
+  }
+  if (patch.permittedAccounts !== undefined) {
+    updatePayload.permittedAccounts = cleanStringList(patch.permittedAccounts, 50, 80);
+  }
+  if (patch.groupMessagesMode !== undefined) {
+    updatePayload.groupMessagesMode = patch.groupMessagesMode;
+  }
+  if (patch.groupHashtags !== undefined) {
+    updatePayload.groupHashtags = cleanStringList(patch.groupHashtags, 15, 40);
+  }
+  if (patch.permittedGroups !== undefined) {
+    updatePayload.permittedGroups = cleanStringList(patch.permittedGroups, 50, 80);
+  }
+  if (patch.customInstructions !== undefined) {
+    updatePayload.customInstructions = patch.customInstructions.trim().slice(0, 2000);
+  }
+  if (patch.tone !== undefined) {
+    updatePayload.tone = patch.tone.trim().slice(0, 80);
+  }
+  if (patch.preferredLanguage !== undefined) {
+    updatePayload.preferredLanguage = patch.preferredLanguage.trim().slice(0, 16);
+  }
+  if (patch.cooldownSeconds !== undefined) {
+    updatePayload.cooldownSeconds = Math.max(
+      0,
+      Math.min(3600, Math.round(Number(patch.cooldownSeconds) || 0))
+    );
+  }
+  if (typeof patch.autoReplyEnabled === 'boolean') {
+    updatePayload.autoReplyEnabled = patch.autoReplyEnabled;
+  }
+  if (typeof patch.emergencyStop === 'boolean') {
+    updatePayload.emergencyStop = patch.emergencyStop;
+  }
+  if (patch.whatsappStatus !== undefined) {
+    updatePayload.whatsappStatus = patch.whatsappStatus;
+  }
 
-  db.accounts[accountId] = updated;
-  writeDb(db, true);
-  notifyTopic('accounts');
+  try {
+    await updateDoc(doc(db, 'vibeAccounts', accountId), updatePayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 
   if (logSummary) {
     await addAccountLog(
@@ -643,50 +377,72 @@ export async function updateVibeAccount(
   }
 }
 
-export async function deleteVibeAccount(accountId: string): Promise<void> {
-  const db = readDb();
-  db.deletedAccountIds = {
-    ...(db.deletedAccountIds ?? {}),
-    [accountId]: Date.now(),
-  };
-  delete db.accounts[accountId];
-  delete db.messages[accountId];
-  delete db.logs[accountId];
-  delete db.contactRules[accountId];
-  delete db.workflows[accountId];
-  delete db.workflowEntries[accountId];
-  delete db.notes[accountId];
-  writeDb(db, true);
+export async function deleteVibeAccount(accountId: string, ownerId?: string): Promise<void> {
+  const path = `vibeAccounts/${accountId}`;
+  const uid = ownerId || auth.currentUser?.uid || '';
+  const subcollections = [
+    'messages',
+    'logs',
+    'contactRules',
+    'workflows',
+    'workflowEntries',
+    'notes',
+  ];
 
-  notifyTopic('accounts');
-  notifyTopic(`account:${accountId}:messages`);
-  notifyTopic(`account:${accountId}:logs`);
-  notifyTopic(`account:${accountId}:rules`);
-  notifyTopic(`account:${accountId}:workflows`);
-  notifyTopic(`account:${accountId}:entries`);
-  notifyTopic(`account:${accountId}:notes`);
+  if (uid) {
+    for (const sub of subcollections) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'vibeAccounts', accountId, sub), where('ownerId', '==', uid), limit(100))
+        );
+        if (!snap.empty) {
+          const batch = writeBatch(db);
+          for (const d of snap.docs) {
+            batch.delete(d.ref);
+          }
+          await batch.commit();
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `${path}/${sub}`);
+      }
+    }
+  }
+
+  try {
+    await deleteDoc(doc(db, 'vibeAccounts', accountId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
 }
 
 export function subscribeAccountMessages(
   accountId: string,
   ownerId: string,
   onData: (messages: AccountMessage[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  accountPhone?: string
 ): Unsubscribe {
-  return subscribeTopic(`account:${accountId}:messages`, () => {
-    try {
-      const db = readDb();
-      const map = db.messages[accountId] ?? {};
-      const items = Object.values(map)
-        .filter((m) => m.ownerId === ownerId)
-        .map((m) => ({ ...m }))
-        .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt))
-        .slice(0, 100);
+  const path = `vibeAccounts/${accountId}/messages`;
+  const q = query(collection(db, 'vibeAccounts', accountId, 'messages'), where('ownerId', '==', ownerId), limit(100));
+  const isLegacyOwner =
+    accountPhone === undefined ? true : phonesMatch(accountPhone, LEGACY_SHARED_SESSION_PHONE);
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: AccountMessage[] = [];
+      for (const d of snapshot.docs) {
+        const msg = { ...(d.data() as Omit<AccountMessage, 'id'>), id: d.id };
+        if (!isLegacyOwner && isLeakedLegacy8801782242874Message(msg)) {
+          continue;
+        }
+        items.push(msg);
+      }
+      items.sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt));
       onData(items);
-    } catch (err) {
-      if (onError && err instanceof Error) onError(err);
-    }
-  });
+    },
+    (err) => forwardSnapshotError(err, OperationType.LIST, path, onError)
+  );
 }
 
 export async function addAccountMessage(
@@ -694,6 +450,7 @@ export async function addAccountMessage(
   ownerId: string,
   input: {
     direction: MessageDirection;
+    holdCategory?: HoldCategory;
     senderName: string;
     senderPhone: string;
     chatType: 'direct' | 'group';
@@ -704,60 +461,59 @@ export async function addAccountMessage(
     reason?: string;
   }
 ): Promise<void> {
-  const db = readDb();
-  const now = Date.now();
   const msgId = generateId('msg');
   const logId = generateId('log');
   const status: MessageStatus =
     input.status || (input.direction === 'held' ? 'held' : input.direction === 'sent' ? 'delivered' : 'logged');
 
-  const msg: AccountMessage = {
-    id: msgId,
+  const senderName = nonEmpty(input.senderName, 'Unknown Contact', 80);
+  const body = nonEmpty(input.body, '[empty message]', 2000);
+
+  const msgPayload: Record<string, unknown> = {
     ownerId,
     accountId,
     direction: input.direction,
-    senderName: (input.senderName.trim() || 'Unknown Contact').slice(0, 80),
-    senderPhone: input.senderPhone.trim().slice(0, 32),
-    chatType: input.chatType,
+    senderName,
+    senderPhone: (input.senderPhone || '').trim().slice(0, 32),
+    chatType: input.chatType === 'group' ? 'group' : 'direct',
     groupName: (input.groupName || '').trim().slice(0, 80),
-    body: input.body.trim().slice(0, 2000),
+    body,
     suggestedReply: (input.suggestedReply || '').trim().slice(0, 2000),
     status,
     reason: (input.reason || '').trim().slice(0, 240),
-    createdAt: now,
-    updatedAt: now,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
   };
 
-  const nextMessages = { ...(db.messages[accountId] ?? {}), [msgId]: msg };
-  db.messages[accountId] = trimMapByTimestamp(nextMessages, 200, (m) => timestampToMillis(m.createdAt));
-
-  const acc = db.accounts[accountId];
-  if (acc) {
-    acc.queriesCount = (acc.queriesCount || 0) + 1;
-    if (input.direction === 'received') acc.receivedCount = (acc.receivedCount || 0) + 1;
-    if (input.direction === 'sent') acc.sentCount = (acc.sentCount || 0) + 1;
-    if (input.direction === 'held') acc.heldCount = (acc.heldCount || 0) + 1;
-    acc.updatedAt = now;
+  if (input.holdCategory && VALID_HOLD_CATEGORIES.has(input.holdCategory)) {
+    msgPayload.holdCategory = input.holdCategory;
   }
 
-  const nextLogs = {
-    ...(db.logs[accountId] ?? {}),
-    [logId]: {
-      id: logId,
-      ownerId,
-      accountId,
-      level: (input.direction === 'held' ? 'warn' : 'info') as LogLevel,
-      category: 'message',
-      message: `Recorded ${input.direction} ${input.chatType} message for ${input.senderName.trim() || 'contact'}.`,
-      createdAt: now,
-    },
+  const accUpdate: Record<string, unknown> = {
+    queriesCount: increment(1),
+    updatedAt: serverTimestamp(),
   };
-  db.logs[accountId] = trimMapByTimestamp(nextLogs, 200, (l) => timestampToMillis(l.createdAt));
+  if (input.direction === 'received') accUpdate.receivedCount = increment(1);
+  if (input.direction === 'sent') accUpdate.sentCount = increment(1);
+  if (input.direction === 'held') accUpdate.heldCount = increment(1);
 
-  writeDb(db, true);
-  notifyTopic('accounts');
-  notifyTopic(`account:${accountId}:messages`);
-  notifyTopic(`account:${accountId}:logs`);
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'vibeAccounts', accountId, 'messages', msgId), msgPayload);
+  batch.update(doc(db, 'vibeAccounts', accountId), accUpdate);
+  batch.set(doc(db, 'vibeAccounts', accountId, 'logs', logId), {
+    ownerId,
+    accountId,
+    level: input.direction === 'held' ? 'warn' : 'info',
+    category: 'message',
+    message: `Recorded ${input.direction} ${input.chatType} message for ${senderName}.`.slice(0, 500),
+    createdAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `vibeAccounts/${accountId}/messages/${msgId}`);
+  }
 }
 
 export async function resolveHeldMessage(
@@ -767,132 +523,116 @@ export async function resolveHeldMessage(
   action: 'approve' | 'reject' | 'clear',
   editedReply?: string
 ): Promise<void> {
-  const db = readDb();
-  const now = Date.now();
-  const acc = db.accounts[accountId];
-  const msgMap = db.messages[accountId] ?? {};
-  const msg = msgMap[messageId];
+  const cleanMsgId = toSafeDocId(messageId, 'msg');
+  const msgRef = doc(db, 'vibeAccounts', accountId, 'messages', cleanMsgId);
+  const accRef = doc(db, 'vibeAccounts', accountId);
   const logId = generateId('log');
 
-  if (!msg) {
-    const nextLogs = {
-      ...(db.logs[accountId] ?? {}),
-      [logId]: {
-        id: logId,
-        ownerId,
-        accountId,
-        level: (action === 'reject' ? 'warn' : 'info') as LogLevel,
-        category: 'review',
-        message:
-          action === 'clear'
-            ? 'Cleared held conversation from review queue.'
-            : action === 'approve'
-            ? 'Approved held reply and moved to Sent ledger.'
-            : 'Rejected held reply draft.',
-        createdAt: now,
-      },
-    };
-    db.logs[accountId] = trimMapByTimestamp(nextLogs, 200, (l) => timestampToMillis(l.createdAt));
-    writeDb(db);
-    notifyTopic(`account:${accountId}:logs`);
-    return;
+  let msgSnap;
+  let accSnap;
+  try {
+    [msgSnap, accSnap] = await Promise.all([getDoc(msgRef), getDoc(accRef)]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `vibeAccounts/${accountId}/messages/${cleanMsgId}`);
   }
 
-  const wasHeld = msg.status === 'held';
-  const shouldDecrementHeld = wasHeld && (acc?.heldCount ?? 0) > 0;
+  const batch = writeBatch(db);
+  const currentHeld = Number(accSnap.data()?.heldCount ?? 0);
 
-  if (action === 'approve') {
-    msg.direction = 'sent';
-    msg.status = 'approved';
-    msg.updatedAt = now;
-    if (editedReply !== undefined) {
-      msg.suggestedReply = editedReply.trim().slice(0, 2000);
+  if (msgSnap.exists()) {
+    const existing = msgSnap.data();
+    const wasHeld = existing?.status === 'held';
+    const shouldDecrementHeld = wasHeld && currentHeld > 0;
+
+    if (action === 'approve') {
+      const patch: Record<string, unknown> = {
+        direction: 'sent',
+        status: 'approved',
+        updatedAt: serverTimestamp(),
+      };
+      if (editedReply !== undefined) {
+        patch.suggestedReply = editedReply.trim().slice(0, 2000);
+      }
+      batch.update(msgRef, patch);
+      batch.update(accRef, {
+        sentCount: increment(1),
+        ...(shouldDecrementHeld ? { heldCount: increment(-1) } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (action === 'clear') {
+      batch.update(msgRef, {
+        direction: 'held',
+        status: 'logged',
+        updatedAt: serverTimestamp(),
+      });
+      if (shouldDecrementHeld) {
+        batch.update(accRef, {
+          heldCount: increment(-1),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } else {
+      batch.update(msgRef, {
+        status: 'rejected',
+        updatedAt: serverTimestamp(),
+      });
+      if (shouldDecrementHeld) {
+        batch.update(accRef, {
+          heldCount: increment(-1),
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
-    if (acc) {
-      acc.sentCount = (acc.sentCount || 0) + 1;
-      if (shouldDecrementHeld) acc.heldCount = Math.max(0, (acc.heldCount || 0) - 1);
-      acc.updatedAt = now;
-    }
-    db.logs[accountId] = {
-      ...(db.logs[accountId] ?? {}),
-      [logId]: {
-        id: logId,
-        ownerId,
-        accountId,
-        level: 'info',
-        category: 'review',
-        message: 'Approved held reply and moved to Sent ledger.',
-        createdAt: now,
-      },
-    };
-  } else if (action === 'clear') {
-    msg.direction = 'held';
-    msg.status = 'logged';
-    msg.updatedAt = now;
-    if (acc && shouldDecrementHeld) {
-      acc.heldCount = Math.max(0, (acc.heldCount || 0) - 1);
-      acc.updatedAt = now;
-    }
-    db.logs[accountId] = {
-      ...(db.logs[accountId] ?? {}),
-      [logId]: {
-        id: logId,
-        ownerId,
-        accountId,
-        level: 'info',
-        category: 'review',
-        message: 'Cleared held conversation and archived in audit log.',
-        createdAt: now,
-      },
-    };
-  } else {
-    msg.status = 'rejected';
-    msg.updatedAt = now;
-    if (acc && shouldDecrementHeld) {
-      acc.heldCount = Math.max(0, (acc.heldCount || 0) - 1);
-      acc.updatedAt = now;
-    }
-    db.logs[accountId] = {
-      ...(db.logs[accountId] ?? {}),
-      [logId]: {
-        id: logId,
-        ownerId,
-        accountId,
-        level: 'warn',
-        category: 'review',
-        message: 'Rejected held reply draft.',
-        createdAt: now,
-      },
-    };
   }
 
-  db.messages[accountId] = msgMap;
-  writeDb(db, true);
-  notifyTopic('accounts');
-  notifyTopic(`account:${accountId}:messages`);
-  notifyTopic(`account:${accountId}:logs`);
+  batch.set(doc(db, 'vibeAccounts', accountId, 'logs', logId), {
+    ownerId,
+    accountId,
+    level: action === 'reject' ? 'warn' : 'info',
+    category: 'review',
+    message:
+      action === 'clear'
+        ? 'Cleared held conversation and archived in audit log.'
+        : action === 'approve'
+        ? 'Approved held reply and moved to Sent ledger.'
+        : 'Rejected held reply draft.',
+    createdAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `vibeAccounts/${accountId}/messages/${cleanMsgId}`);
+  }
 }
 
 export function subscribeAccountLogs(
   accountId: string,
   ownerId: string,
   onData: (logs: AccountLog[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  accountPhone?: string
 ): Unsubscribe {
-  return subscribeTopic(`account:${accountId}:logs`, () => {
-    try {
-      const db = readDb();
-      const map = db.logs[accountId] ?? {};
-      const items = Object.values(map)
-        .filter((l) => l.ownerId === ownerId)
-        .map((l) => ({ ...l }))
-        .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt))
-        .slice(0, 100);
+  const path = `vibeAccounts/${accountId}/logs`;
+  const q = query(collection(db, 'vibeAccounts', accountId, 'logs'), where('ownerId', '==', ownerId), limit(100));
+  const isLegacyOwner =
+    accountPhone === undefined ? true : phonesMatch(accountPhone, LEGACY_SHARED_SESSION_PHONE);
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: AccountLog[] = [];
+      for (const d of snapshot.docs) {
+        const log = { ...(d.data() as Omit<AccountLog, 'id'>), id: d.id };
+        if (isTestStubLog(log)) continue;
+        if (!isLegacyOwner && isLeakedLegacy8801782242874Log(log)) continue;
+        items.push(log);
+      }
+      items.sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt));
       onData(items);
-    } catch (err) {
-      if (onError && err instanceof Error) onError(err);
-    }
-  });
+    },
+    (err) => forwardSnapshotError(err, OperationType.LIST, path, onError)
+  );
 }
 
 export async function addAccountLog(
@@ -902,23 +642,20 @@ export async function addAccountLog(
   category: string,
   message: string
 ): Promise<void> {
-  const db = readDb();
   const logId = generateId('log');
-  const nextLogs = {
-    ...(db.logs[accountId] ?? {}),
-    [logId]: {
-      id: logId,
+  const path = `vibeAccounts/${accountId}/logs/${logId}`;
+  try {
+    await setDoc(doc(db, 'vibeAccounts', accountId, 'logs', logId), {
       ownerId,
       accountId,
       level,
-      category: category.trim().slice(0, 40),
-      message: message.trim().slice(0, 500),
-      createdAt: Date.now(),
-    },
-  };
-  db.logs[accountId] = trimMapByTimestamp(nextLogs, 200, (l) => timestampToMillis(l.createdAt));
-  writeDb(db);
-  notifyTopic(`account:${accountId}:logs`);
+      category: nonEmpty(category, 'system', 40),
+      message: nonEmpty(message, 'Event logged', 500),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
 }
 
 export function subscribeContactRules(
@@ -927,20 +664,22 @@ export function subscribeContactRules(
   onData: (rules: ContactRule[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  return subscribeTopic(`account:${accountId}:rules`, () => {
-    try {
-      const db = readDb();
-      const map = db.contactRules[accountId] ?? {};
-      const items = Object.values(map)
-        .filter((r) => r.ownerId === ownerId)
-        .map((r) => ({ ...r }))
-        .sort((a, b) => timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt))
-        .slice(0, 100);
+  const path = `vibeAccounts/${accountId}/contactRules`;
+  const q = query(
+    collection(db, 'vibeAccounts', accountId, 'contactRules'),
+    where('ownerId', '==', ownerId),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items = snapshot.docs
+        .map((d) => ({ ...(d.data() as Omit<ContactRule, 'id'>), id: d.id }))
+        .sort((a, b) => timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt));
       onData(items);
-    } catch (err) {
-      if (onError && err instanceof Error) onError(err);
-    }
-  });
+    },
+    (err) => forwardSnapshotError(err, OperationType.LIST, path, onError)
+  );
 }
 
 export async function saveContactRule(
@@ -954,35 +693,54 @@ export async function saveContactRule(
     customInstruction: string;
   }
 ): Promise<void> {
-  const db = readDb();
-  const now = Date.now();
-  const ruleId = input.id || generateId('rule');
-  const existing = db.contactRules[accountId]?.[ruleId];
+  const ruleId = input.id ? toSafeDocId(input.id, 'rule') : generateId('rule');
+  const ruleRef = doc(db, 'vibeAccounts', accountId, 'contactRules', ruleId);
+  const path = `vibeAccounts/${accountId}/contactRules/${ruleId}`;
 
-  db.contactRules[accountId] = {
-    ...(db.contactRules[accountId] ?? {}),
-    [ruleId]: {
-      id: ruleId,
-      ownerId,
-      accountId,
-      contactName: input.contactName.trim().slice(0, 80),
-      contactPhone: input.contactPhone.trim().slice(0, 40),
-      permission: input.permission,
-      customInstruction: input.customInstruction.trim().slice(0, 1200),
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    },
-  };
+  const contactName = nonEmpty(input.contactName, 'Contact', 80);
+  const contactPhone = (input.contactPhone || '').trim().slice(0, 40);
+  const customInstruction = (input.customInstruction || '').trim().slice(0, 1200);
 
-  writeDb(db, true);
-  notifyTopic(`account:${accountId}:rules`);
+  let exists = false;
+  if (input.id) {
+    try {
+      exists = (await getDoc(ruleRef)).exists();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, path);
+    }
+  }
+
+  try {
+    if (exists) {
+      await updateDoc(ruleRef, {
+        contactName,
+        contactPhone,
+        permission: input.permission,
+        customInstruction,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ruleRef, {
+        ownerId,
+        accountId,
+        contactName,
+        contactPhone,
+        permission: input.permission,
+        customInstruction,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, exists ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
 
   await addAccountLog(
     accountId,
     ownerId,
     'info',
     'permissions',
-    `Saved rule for ${input.contactName.trim()} (${input.permission}).`
+    `Saved rule for ${contactName} (${input.permission}).`
   );
 }
 
@@ -992,22 +750,18 @@ export async function deleteContactRule(
   ownerId: string,
   contactName: string
 ): Promise<void> {
-  const db = readDb();
-  if (db.contactRules[accountId]) {
-    delete db.contactRules[accountId][ruleId];
+  const cleanId = toSafeDocId(ruleId, 'rule');
+  const path = `vibeAccounts/${accountId}/contactRules/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'vibeAccounts', accountId, 'contactRules', cleanId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
-  writeDb(db, true);
-  notifyTopic(`account:${accountId}:rules`);
   await addAccountLog(accountId, ownerId, 'info', 'permissions', `Removed contact rule for ${contactName}.`);
 }
 
-function toSafeRecordId(raw: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return `srv_${cleaned}`.slice(0, 120);
-}
-
 /**
- * Idempotently persists a real WhatsApp server activity message into local workspace storage.
+ * Idempotently persists a real WhatsApp server activity message into Firestore.
  */
 export async function syncServerMessageToFirestore(
   accountId: string,
@@ -1015,6 +769,7 @@ export async function syncServerMessageToFirestore(
   msg: {
     id: string;
     direction: MessageDirection;
+    holdCategory?: HoldCategory;
     senderName: string;
     senderPhone: string;
     chatType: 'direct' | 'group';
@@ -1025,51 +780,59 @@ export async function syncServerMessageToFirestore(
     reason?: string;
   }
 ): Promise<boolean> {
-  try {
-    const db = readDb();
-    const docId = toSafeRecordId(msg.id);
-    const map = db.messages[accountId] ?? {};
-    if (map[docId]) return false;
+  const docId = toSafeServerId(msg.id);
+  const msgRef = doc(db, 'vibeAccounts', accountId, 'messages', docId);
+  const accRef = doc(db, 'vibeAccounts', accountId);
+  const path = `vibeAccounts/${accountId}/messages/${docId}`;
 
-    const now = Date.now();
-    map[docId] = {
-      id: docId,
+  try {
+    const existingSnap = await getDoc(msgRef);
+    if (existingSnap.exists()) return false;
+
+    const payload: Record<string, unknown> = {
       ownerId,
       accountId,
       direction: msg.direction,
-      senderName: (msg.senderName?.trim() || 'Unknown Contact').slice(0, 80),
+      senderName: nonEmpty(msg.senderName, 'Unknown Contact', 80),
       senderPhone: (msg.senderPhone || '').trim().slice(0, 32),
       chatType: msg.chatType === 'group' ? 'group' : 'direct',
       groupName: (msg.groupName || '').trim().slice(0, 80),
-      body: (msg.body?.trim() || '[empty message]').slice(0, 2000),
+      body: nonEmpty(msg.body, '[empty message]', 2000),
       suggestedReply: (msg.suggestedReply || '').trim().slice(0, 2000),
       status: msg.status,
       reason: (msg.reason || '').trim().slice(0, 240),
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     };
-    db.messages[accountId] = trimMapByTimestamp(map, 200, (m) => timestampToMillis(m.createdAt));
-
-    const acc = db.accounts[accountId];
-    if (acc) {
-      acc.queriesCount = (acc.queriesCount || 0) + 1;
-      if (msg.direction === 'received') acc.receivedCount = (acc.receivedCount || 0) + 1;
-      if (msg.direction === 'sent') acc.sentCount = (acc.sentCount || 0) + 1;
-      if (msg.direction === 'held') acc.heldCount = (acc.heldCount || 0) + 1;
-      acc.updatedAt = now;
+    if (msg.holdCategory && VALID_HOLD_CATEGORIES.has(msg.holdCategory)) {
+      payload.holdCategory = msg.holdCategory;
     }
 
-    writeDb(db);
-    notifyTopic('accounts');
-    notifyTopic(`account:${accountId}:messages`);
+    const accUpdate: Record<string, unknown> = {
+      queriesCount: increment(1),
+      updatedAt: serverTimestamp(),
+    };
+    if (msg.direction === 'received') accUpdate.receivedCount = increment(1);
+    if (msg.direction === 'sent') accUpdate.sentCount = increment(1);
+    if (msg.direction === 'held') accUpdate.heldCount = increment(1);
+
+    const batch = writeBatch(db);
+    batch.set(msgRef, payload);
+    batch.update(accRef, accUpdate);
+    await batch.commit();
     return true;
-  } catch {
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    } catch {
+      // Structured Firestore error already logged; prevent unhandled promise rejection in background sync
+    }
     return false;
   }
 }
 
 /**
- * Idempotently persists a real WhatsApp server audit log entry into local workspace storage.
+ * Idempotently persists a real WhatsApp server audit log entry into Firestore.
  */
 export async function syncServerLogToFirestore(
   accountId: string,
@@ -1081,33 +844,31 @@ export async function syncServerLogToFirestore(
     message: string;
   }
 ): Promise<boolean> {
-  try {
-    const db = readDb();
-    const docId = toSafeRecordId(entry.id);
-    const map = db.logs[accountId] ?? {};
-    if (map[docId]) return false;
+  const docId = toSafeServerId(entry.id);
+  const logRef = doc(db, 'vibeAccounts', accountId, 'logs', docId);
+  const path = `vibeAccounts/${accountId}/logs/${docId}`;
 
-    map[docId] = {
-      id: docId,
+  try {
+    const existingSnap = await getDoc(logRef);
+    if (existingSnap.exists()) return false;
+
+    await setDoc(logRef, {
       ownerId,
       accountId,
       level: entry.level,
-      category: (entry.category || 'system').trim().slice(0, 40),
-      message: (entry.message?.trim() || 'Event logged').slice(0, 500),
-      createdAt: Date.now(),
-    };
-    db.logs[accountId] = trimMapByTimestamp(map, 200, (l) => timestampToMillis(l.createdAt));
-    writeDb(db);
-    notifyTopic(`account:${accountId}:logs`);
+      category: nonEmpty(entry.category, 'system', 40),
+      message: nonEmpty(entry.message, 'Event logged', 500),
+      createdAt: serverTimestamp(),
+    });
     return true;
-  } catch {
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    } catch {
+      // Already logged cleanly
+    }
     return false;
   }
-}
-
-function toSafeWorkflowDocId(raw: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return (cleaned || `wf_${Date.now()}`).slice(0, 120);
 }
 
 export function subscribeAccountWorkflows(
@@ -1116,20 +877,49 @@ export function subscribeAccountWorkflows(
   onData: (workflows: CustomWorkflow[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  return subscribeTopic(`account:${accountId}:workflows`, () => {
-    try {
-      const db = readDb();
-      const map = db.workflows[accountId] ?? {};
-      const items: CustomWorkflow[] = Object.values(map)
-        .filter((wf) => !wf.ownerId || wf.ownerId === ownerId)
-        .map(({ ownerId: _ignored, ...rest }) => ({ ...rest }))
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, 50);
+  const path = `vibeAccounts/${accountId}/workflows`;
+  const q = query(
+    collection(db, 'vibeAccounts', accountId, 'workflows'),
+    where('ownerId', '==', ownerId),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: CustomWorkflow[] = snapshot.docs
+        .map((d) => {
+          const raw = d.data() as Record<string, any>;
+          const jids = Array.isArray(raw.selectedChatJids) ? (raw.selectedChatJids as string[]) : [];
+          const names = Array.isArray(raw.selectedChatNames) ? (raw.selectedChatNames as string[]) : [];
+          return {
+            id: d.id,
+            accountId,
+            name: String(raw.name || 'Untitled Workflow'),
+            description: String(raw.description || ''),
+            enabled: Boolean(raw.enabled),
+            pattern: raw.pattern,
+            audience: raw.audience,
+            replyMode: raw.replyMode,
+            targetMode: raw.targetMode,
+            selectedChats: jids.map((jid, idx) => ({
+              jid,
+              name: names[idx] || jid,
+              isGroup: jid.endsWith('@g.us'),
+            })),
+            triggerMode: raw.triggerMode,
+            triggerTags: Array.isArray(raw.triggerTags) ? raw.triggerTags : [],
+            queryTags: Array.isArray(raw.queryTags) ? raw.queryTags : [],
+            instructionPrompt: String(raw.instructionPrompt || ''),
+            captureOwnMessages: Boolean(raw.captureOwnMessages),
+            createdAt: timestampToMillis(raw.createdAt) || Date.now(),
+            updatedAt: timestampToMillis(raw.updatedAt) || Date.now(),
+          } satisfies CustomWorkflow;
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt);
       onData(items);
-    } catch (err) {
-      if (onError && err instanceof Error) onError(err);
-    }
-  });
+    },
+    (err) => forwardSnapshotError(err, OperationType.LIST, path, onError)
+  );
 }
 
 export async function saveAccountWorkflow(
@@ -1137,61 +927,75 @@ export async function saveAccountWorkflow(
   ownerId: string,
   workflow: CustomWorkflow
 ): Promise<void> {
-  const db = readDb();
-  const docId = toSafeWorkflowDocId(workflow.id);
-  const existing = db.workflows[accountId]?.[docId];
-  const now = Date.now();
+  const docId = toSafeDocId(workflow.id, 'wf');
+  const wfRef = doc(db, 'vibeAccounts', accountId, 'workflows', docId);
+  const path = `vibeAccounts/${accountId}/workflows/${docId}`;
 
-  const selectedChats = (workflow.selectedChats || [])
+  const cleanChats = (workflow.selectedChats || [])
     .filter((c) => Boolean(c.jid?.trim()))
     .slice(0, 50)
     .map((c) => ({
       jid: c.jid.trim().slice(0, 128),
-      name: (c.name || c.jid.replace('@g.us', '').replace('@s.whatsapp.net', '') || 'Chat').trim().slice(0, 120),
-      isGroup: Boolean(c.isGroup || c.jid.endsWith('@g.us')),
+      name: nonEmpty(c.name || c.jid.replace('@g.us', '').replace('@s.whatsapp.net', ''), 'Chat', 120),
     }));
 
+  const selectedChatJids = cleanChats.map((c) => c.jid);
+  const selectedChatNames = cleanChats.map((c) => c.name);
   const triggerTags = cleanStringList(workflow.triggerTags || [], 20, 60);
   const queryTags = cleanStringList(workflow.queryTags || [], 15, 60);
 
-  db.workflows[accountId] = {
-    ...(db.workflows[accountId] ?? {}),
-    [docId]: {
-      id: docId,
-      ownerId,
-      name: (workflow.name.trim() || 'Untitled Workflow').slice(0, 80),
-      description: (workflow.description || '').trim().slice(0, 240),
-      enabled: Boolean(workflow.enabled),
-      pattern: workflow.pattern,
-      audience: workflow.audience,
-      replyMode: workflow.replyMode,
-      targetMode: workflow.targetMode,
-      selectedChats,
-      triggerMode: workflow.triggerMode,
-      triggerTags,
-      queryTags,
-      instructionPrompt: (workflow.instructionPrompt || '').trim().slice(0, 2000),
-      captureOwnMessages: Boolean(workflow.captureOwnMessages),
-      createdAt: existing?.createdAt || workflow.createdAt || now,
-      updatedAt: now,
-    },
+  let exists = false;
+  try {
+    exists = (await getDoc(wfRef)).exists();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  const mutableFields = {
+    name: nonEmpty(workflow.name, 'Untitled Workflow', 80),
+    description: (workflow.description || '').trim().slice(0, 240),
+    enabled: Boolean(workflow.enabled),
+    pattern: workflow.pattern,
+    audience: workflow.audience,
+    replyMode: workflow.replyMode,
+    targetMode: workflow.targetMode,
+    selectedChatJids,
+    selectedChatNames,
+    triggerMode: workflow.triggerMode,
+    triggerTags,
+    queryTags,
+    instructionPrompt: (workflow.instructionPrompt || '').trim().slice(0, 2000),
+    captureOwnMessages: Boolean(workflow.captureOwnMessages),
+    updatedAt: serverTimestamp(),
   };
 
-  writeDb(db, true);
-  notifyTopic(`account:${accountId}:workflows`);
+  try {
+    if (exists) {
+      await updateDoc(wfRef, mutableFields);
+    } else {
+      await setDoc(wfRef, {
+        ownerId,
+        accountId,
+        ...mutableFields,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, exists ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
 }
 
 export async function deleteAccountWorkflow(
   accountId: string,
   workflowId: string
 ): Promise<void> {
-  const db = readDb();
-  const docId = toSafeWorkflowDocId(workflowId);
-  if (db.workflows[accountId]) {
-    delete db.workflows[accountId][docId];
+  const docId = toSafeDocId(workflowId, 'wf');
+  const path = `vibeAccounts/${accountId}/workflows/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'vibeAccounts', accountId, 'workflows', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
-  writeDb(db, true);
-  notifyTopic(`account:${accountId}:workflows`);
 }
 
 export function subscribeWorkflowEntries(
@@ -1200,20 +1004,51 @@ export function subscribeWorkflowEntries(
   onData: (entries: WorkflowEntry[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  return subscribeTopic(`account:${accountId}:entries`, () => {
-    try {
-      const db = readDb();
-      const map = db.workflowEntries[accountId] ?? {};
-      const items: WorkflowEntry[] = Object.values(map)
-        .filter((entry) => !entry.ownerId || entry.ownerId === ownerId)
-        .map(({ ownerId: _ignored, ...rest }) => ({ ...rest }))
-        .sort((a, b) => b.capturedAt - a.capturedAt)
-        .slice(0, 150);
+  const path = `vibeAccounts/${accountId}/workflowEntries`;
+  const q = query(
+    collection(db, 'vibeAccounts', accountId, 'workflowEntries'),
+    where('ownerId', '==', ownerId),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: WorkflowEntry[] = [];
+      for (const d of snapshot.docs) {
+        const raw = d.data() as Record<string, any>;
+        const entry: WorkflowEntry = {
+          id: d.id,
+          accountId,
+          workflowId: String(raw.workflowId || 'wf'),
+          workflowName: String(raw.workflowName || 'Workflow'),
+          pattern: raw.pattern,
+          audience: raw.audience,
+          sourceJid: String(raw.sourceJid || 'chat'),
+          sourceName: String(raw.sourceName || 'Chat'),
+          groupName: String(raw.groupName || ''),
+          isGroup: Boolean(raw.isGroup),
+          senderName: String(raw.senderName || 'Unknown'),
+          senderPhone: String(raw.senderPhone || ''),
+          triggerMatched: String(raw.triggerMatched || ''),
+          rawMessage: String(raw.rawMessage || ''),
+          capturedAt: Number(raw.capturedAt) || timestampToMillis(raw.createdAt) || Date.now(),
+          date: String(raw.date || ''),
+          time: String(raw.time || ''),
+          dueDate: String(raw.dueDate || ''),
+          subject: String(raw.subject || 'General'),
+          info: String(raw.info || ''),
+          fullSummary: String(raw.fullSummary || ''),
+          replySent: String(raw.replySent || ''),
+          status: raw.status || 'new',
+        };
+        if (isTestStubEntry(d.id, entry)) continue;
+        items.push(entry);
+      }
+      items.sort((a, b) => b.capturedAt - a.capturedAt);
       onData(items);
-    } catch (err) {
-      if (onError && err instanceof Error) onError(err);
-    }
-  });
+    },
+    (err) => forwardSnapshotError(err, OperationType.LIST, path, onError)
+  );
 }
 
 export async function syncWorkflowEntryToFirestore(
@@ -1221,42 +1056,49 @@ export async function syncWorkflowEntryToFirestore(
   ownerId: string,
   entry: WorkflowEntry
 ): Promise<boolean> {
-  try {
-    const db = readDb();
-    const docId = toSafeWorkflowDocId(entry.id);
-    const map = db.workflowEntries[accountId] ?? {};
-    if (map[docId]) return false;
+  const docId = toSafeDocId(entry.id, 'wfe');
+  const entryRef = doc(db, 'vibeAccounts', accountId, 'workflowEntries', docId);
+  const path = `vibeAccounts/${accountId}/workflowEntries/${docId}`;
 
-    map[docId] = {
-      id: docId,
+  try {
+    const existingSnap = await getDoc(entryRef);
+    if (existingSnap.exists()) return false;
+
+    const rawMessage = nonEmpty(entry.rawMessage, '[empty]', 2000);
+    await setDoc(entryRef, {
       ownerId,
-      workflowId: (entry.workflowId || 'wf').slice(0, 80),
-      workflowName: (entry.workflowName?.trim() || 'Workflow').slice(0, 80),
+      accountId,
+      workflowId: nonEmpty(entry.workflowId, 'wf', 80),
+      workflowName: nonEmpty(entry.workflowName, 'Workflow', 80),
       pattern: entry.pattern,
       audience: entry.audience,
-      sourceJid: (entry.sourceJid?.trim() || 'chat').slice(0, 128),
-      sourceName: (entry.sourceName?.trim() || 'Chat').slice(0, 120),
+      sourceJid: nonEmpty(entry.sourceJid, 'chat', 128),
+      sourceName: nonEmpty(entry.sourceName, 'Chat', 120),
       groupName: (entry.groupName || '').trim().slice(0, 120),
       isGroup: Boolean(entry.isGroup),
-      senderName: (entry.senderName?.trim() || 'Unknown').slice(0, 80),
+      senderName: nonEmpty(entry.senderName, 'Unknown', 80),
       senderPhone: (entry.senderPhone || '').trim().slice(0, 40),
       triggerMatched: (entry.triggerMatched || '').trim().slice(0, 60),
-      rawMessage: (entry.rawMessage?.trim() || '[empty]').slice(0, 2000),
+      rawMessage,
       capturedAt: Math.max(0, Math.round(Number(entry.capturedAt) || Date.now())),
-      date: (entry.date?.trim() || new Date().toLocaleDateString()).slice(0, 60),
-      time: (entry.time?.trim() || new Date().toLocaleTimeString()).slice(0, 40),
+      date: nonEmpty(entry.date, new Date().toLocaleDateString(), 60),
+      time: nonEmpty(entry.time, new Date().toLocaleTimeString(), 40),
       dueDate: (entry.dueDate || '').trim().slice(0, 80),
-      subject: (entry.subject?.trim() || 'General').slice(0, 120),
+      subject: nonEmpty(entry.subject, 'General', 120),
       info: (entry.info || '').trim().slice(0, 500),
-      fullSummary: (entry.fullSummary?.trim() || entry.rawMessage?.trim() || 'Captured entry').slice(0, 1200),
+      fullSummary: nonEmpty(entry.fullSummary || rawMessage, 'Captured entry', 1200),
       replySent: (entry.replySent || '').trim().slice(0, 500),
       status: entry.status || 'new',
-    };
-    db.workflowEntries[accountId] = trimMapByTimestamp(map, 200, (e) => e.capturedAt);
-    writeDb(db);
-    notifyTopic(`account:${accountId}:entries`);
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
     return true;
-  } catch {
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    } catch {
+      // Already logged
+    }
     return false;
   }
 }
@@ -1266,26 +1108,29 @@ export async function updateWorkflowEntryStatusFirestore(
   entryId: string,
   status: WorkflowEntryStatus
 ): Promise<void> {
-  const db = readDb();
-  const docId = toSafeWorkflowDocId(entryId);
-  const existing = db.workflowEntries[accountId]?.[docId];
-  if (!existing) return;
-  existing.status = status;
-  writeDb(db, true);
-  notifyTopic(`account:${accountId}:entries`);
+  const docId = toSafeDocId(entryId, 'wfe');
+  const path = `vibeAccounts/${accountId}/workflowEntries/${docId}`;
+  try {
+    await updateDoc(doc(db, 'vibeAccounts', accountId, 'workflowEntries', docId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }
 
 export async function deleteWorkflowEntryFirestore(
   accountId: string,
   entryId: string
 ): Promise<void> {
-  const db = readDb();
-  const docId = toSafeWorkflowDocId(entryId);
-  if (db.workflowEntries[accountId]) {
-    delete db.workflowEntries[accountId][docId];
+  const docId = toSafeDocId(entryId, 'wfe');
+  const path = `vibeAccounts/${accountId}/workflowEntries/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'vibeAccounts', accountId, 'workflowEntries', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
-  writeDb(db, true);
-  notifyTopic(`account:${accountId}:entries`);
 }
 
 export function subscribeAccountNotes(
@@ -1294,23 +1139,39 @@ export function subscribeAccountNotes(
   onData: (notes: AccountNote[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  return subscribeTopic(`account:${accountId}:notes`, () => {
-    try {
-      const db = readDb();
-      const map = db.notes[accountId] ?? {};
-      const items = Object.values(map)
-        .filter((n) => n.ownerId === ownerId)
-        .map((n) => ({ ...n }))
+  const path = `vibeAccounts/${accountId}/notes`;
+  const q = query(
+    collection(db, 'vibeAccounts', accountId, 'notes'),
+    where('ownerId', '==', ownerId),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: AccountNote[] = snapshot.docs
+        .map((d) => {
+          const raw = d.data() as Record<string, any>;
+          return {
+            id: d.id,
+            ownerId: String(raw.ownerId || ownerId),
+            accountId,
+            title: String(raw.title || 'Saved Note'),
+            content: String(raw.content || ''),
+            source: raw.source === 'whatsapp' ? 'whatsapp' : 'website',
+            sourceName: String(raw.sourceName || 'Website Console'),
+            pinned: Boolean(raw.pinned),
+            createdAt: timestampToMillis(raw.createdAt) || Date.now(),
+            updatedAt: timestampToMillis(raw.updatedAt) || Date.now(),
+          } satisfies AccountNote;
+        })
         .sort((a, b) => {
           if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-          return timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt);
-        })
-        .slice(0, 150);
+          return b.updatedAt - a.updatedAt;
+        });
       onData(items);
-    } catch (err) {
-      if (onError && err instanceof Error) onError(err);
-    }
-  });
+    },
+    (err) => forwardSnapshotError(err, OperationType.LIST, path, onError)
+  );
 }
 
 export async function saveAccountNote(
@@ -1325,31 +1186,51 @@ export async function saveAccountNote(
     pinned?: boolean;
   }
 ): Promise<string> {
-  const db = readDb();
-  const cleanId = input.id ? toSafeWorkflowDocId(input.id) : generateId('note');
-  const existing = db.notes[accountId]?.[cleanId];
-  const now = Date.now();
-  const title = (input.title.trim() || input.content.trim().slice(0, 60) || 'Saved Note').slice(0, 120);
-  const content = (input.content.trim() || title).slice(0, 2000);
+  const cleanId = input.id ? toSafeDocId(input.id, 'note') : generateId('note');
+  const noteRef = doc(db, 'vibeAccounts', accountId, 'notes', cleanId);
+  const path = `vibeAccounts/${accountId}/notes/${cleanId}`;
 
-  db.notes[accountId] = {
-    ...(db.notes[accountId] ?? {}),
-    [cleanId]: {
-      id: cleanId,
-      ownerId,
-      accountId,
-      title,
-      content,
-      source: existing?.source ?? (input.source === 'whatsapp' ? 'whatsapp' : 'website'),
-      sourceName: existing?.sourceName ?? (input.sourceName?.trim() || 'Website Console').slice(0, 120),
-      pinned: typeof input.pinned === 'boolean' ? input.pinned : Boolean(existing?.pinned),
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    },
-  };
+  const title = nonEmpty(input.title || input.content?.slice(0, 60), 'Saved Note', 120);
+  const content = nonEmpty(input.content, title, 2000);
 
-  writeDb(db, true);
-  notifyTopic(`account:${accountId}:notes`);
+  let existingSnap = null;
+  if (input.id) {
+    try {
+      existingSnap = await getDoc(noteRef);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, path);
+    }
+  }
+
+  try {
+    if (existingSnap && existingSnap.exists()) {
+      const existingData = existingSnap.data();
+      await updateDoc(noteRef, {
+        title,
+        content,
+        pinned: typeof input.pinned === 'boolean' ? input.pinned : Boolean(existingData?.pinned),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(noteRef, {
+        ownerId,
+        accountId,
+        title,
+        content,
+        source: input.source === 'whatsapp' ? 'whatsapp' : 'website',
+        sourceName: (input.sourceName?.trim() || 'Website Console').slice(0, 120),
+        pinned: Boolean(input.pinned),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      existingSnap?.exists() ? OperationType.UPDATE : OperationType.CREATE,
+      path
+    );
+  }
   return cleanId;
 }
 
@@ -1365,17 +1246,17 @@ export async function syncServerNoteToFirestore(
     pinned: boolean;
   }
 ): Promise<boolean> {
-  try {
-    const db = readDb();
-    const docId = toSafeWorkflowDocId(note.id);
-    const map = db.notes[accountId] ?? {};
-    if (map[docId]) return false;
+  const docId = toSafeDocId(note.id, 'note');
+  const noteRef = doc(db, 'vibeAccounts', accountId, 'notes', docId);
+  const path = `vibeAccounts/${accountId}/notes/${docId}`;
 
-    const now = Date.now();
-    const title = (note.title.trim() || 'Saved Note').slice(0, 120);
-    const content = (note.content.trim() || title).slice(0, 2000);
-    map[docId] = {
-      id: docId,
+  try {
+    const existingSnap = await getDoc(noteRef);
+    if (existingSnap.exists()) return false;
+
+    const title = nonEmpty(note.title, 'Saved Note', 120);
+    const content = nonEmpty(note.content, title, 2000);
+    await setDoc(noteRef, {
       ownerId,
       accountId,
       title,
@@ -1383,14 +1264,16 @@ export async function syncServerNoteToFirestore(
       source: note.source === 'whatsapp' ? 'whatsapp' : 'website',
       sourceName: (note.sourceName?.trim() || 'WhatsApp').slice(0, 120),
       pinned: Boolean(note.pinned),
-      createdAt: now,
-      updatedAt: now,
-    };
-    db.notes[accountId] = map;
-    writeDb(db);
-    notifyTopic(`account:${accountId}:notes`);
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
     return true;
-  } catch {
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    } catch {
+      // Already logged cleanly
+    }
     return false;
   }
 }
@@ -1399,13 +1282,13 @@ export async function deleteAccountNote(
   accountId: string,
   noteId: string
 ): Promise<void> {
-  const db = readDb();
-  const docId = toSafeWorkflowDocId(noteId);
-  if (db.notes[accountId]) {
-    delete db.notes[accountId][docId];
+  const docId = toSafeDocId(noteId, 'note');
+  const path = `vibeAccounts/${accountId}/notes/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'vibeAccounts', accountId, 'notes', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
-  writeDb(db, true);
-  notifyTopic(`account:${accountId}:notes`);
 }
 
 export async function seedHomeworkBotWorkflowsForAccount(

@@ -146,10 +146,12 @@ export function OAuthConsentPage({ onBackToApp }: { onBackToApp: () => void }) {
     setSubmitting(true);
     setError(null);
     try {
+      const idToken = await user.getIdToken();
       const resp = await fetch('/api/mcp/oauth/approve', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           ownerUid: user.uid,

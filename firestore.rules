@@ -76,7 +76,7 @@ service cloud.firestore {
         && data.cooldownSeconds is int && data.cooldownSeconds >= 0 && data.cooldownSeconds <= 3600
         && data.autoReplyEnabled is bool
         && data.emergencyStop is bool
-        && data.whatsappStatus in ['unlinked', 'awaiting_qr', 'connected', 'disconnected']
+        && data.whatsappStatus in ['unlinked', 'awaiting_qr', 'awaiting_pairing_code', 'connected', 'disconnected']
         && data.queriesCount is int && data.queriesCount >= 0
         && data.receivedCount is int && data.receivedCount >= 0
         && data.sentCount is int && data.sentCount >= 0
@@ -101,13 +101,14 @@ service cloud.firestore {
           'chatType', 'body', 'status', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'accountId', 'direction', 'senderName', 'senderPhone',
+          'ownerId', 'accountId', 'direction', 'holdCategory', 'senderName', 'senderPhone',
           'chatType', 'groupName', 'body', 'suggestedReply', 'status', 'reason',
           'createdAt', 'updatedAt'
         ])
         && data.accountId == accountId
         && data.ownerId == request.auth.uid
         && data.direction in ['received', 'sent', 'held']
+        && (!('holdCategory' in data) || data.holdCategory in ['emergency', 'financial', 'item_request', 'sensitive'])
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
         && (!('senderPhone' in data) || (data.senderPhone is string && data.senderPhone.size() <= 32))
         && data.chatType in ['direct', 'group']

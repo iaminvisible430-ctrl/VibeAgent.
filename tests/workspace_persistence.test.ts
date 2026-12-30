@@ -7,7 +7,9 @@ import http from 'node:http';
 import express from 'express';
 import { dashboardRouter } from '../src/dashboard/routes.js';
 import { phonesMatch, normalizePhoneDigits } from '../src/lib/types.js';
-import { sanitizeDbState } from '../src/lib/accountsService.js';
+import { sanitizeDbState } from '../src/lib/isolation.js';
+import { BaileysWhatsAppClient } from '../src/whatsapp/client.js';
+import { mcpDashboardRouter } from '../src/mcp/server.js';
 
 describe('Workspace Persistence & Per-Account Isolation Suite', () => {
   test('phonesMatch normalizes Baileys JIDs, +country codes, and strictly separates different accounts', () => {
@@ -256,6 +258,55 @@ describe('Workspace Persistence & Per-Account Isolation Suite', () => {
         process.env.WORKSPACE_DB_FILE = prevEnv;
       }
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('BaileysWhatsAppClient.requestPairingCode validates phone digits and guards active sessions unless replaceExisting is set', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibeagent-pair-'));
+    try {
+      const client = new BaileysWhatsAppClient({ sessionDir: tmpDir });
+
+      await assert.rejects(
+        () => client.requestPairingCode('123'),
+        /valid phone number with country code/i
+      );
+
+      client.status = 'connected';
+      await assert.rejects(
+        () => client.requestPairingCode('+8801938463001'),
+        /already linked and connected/i
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('POST /api/mcp/oauth/approve requires a Firebase ID Bearer token', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/mcp', mcpDashboardRouter);
+
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+
+    try {
+      const port = (server.address() as { port: number }).port;
+      const res = await fetch(`http://127.0.0.1:${port}/api/mcp/oauth/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_id: 'test-client',
+          redirect_uri: 'http://localhost/cb',
+          code_challenge: 'challenge',
+          code_challenge_method: 'S256',
+          account_id: 'acc_test',
+          scopes: ['whatsapp:read'],
+        }),
+      });
+      assert.strictEqual(res.status, 401);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

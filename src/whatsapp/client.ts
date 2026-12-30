@@ -408,18 +408,53 @@ export class BaileysWhatsAppClient extends EventEmitter {
     }
   }
 
+  private async waitForPairingSocketReady(timeoutMs = 15_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if ((this.status as ConnectionStatus) === 'connected') {
+        throw new Error('WhatsApp connected before a pairing code was needed.');
+      }
+      if (
+        this.socket &&
+        typeof this.socket.requestPairingCode === 'function' &&
+        (this.qrDataUrl || this.socket?.ws?.isOpen)
+      ) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
   /**
    * Request an 8-character WhatsApp pairing code so single-device mobile users
    * can link via WhatsApp > Linked Devices > Link with phone number instead.
    */
-  public async requestPairingCode(rawPhone: string): Promise<{ code: string; expiry: number }> {
+  public async requestPairingCode(
+    rawPhone: string,
+    options?: { replaceExisting?: boolean }
+  ): Promise<{ code: string; expiry: number }> {
     const digits = rawPhone.replace(/\D/g, '');
     if (digits.length < 7 || digits.length > 15) {
       throw new Error('Enter a valid phone number with country code (7–15 digits, e.g. 8801712345678).');
     }
 
+    const replaceExisting = Boolean(options?.replaceExisting);
+
     if (this.status === 'connected') {
-      throw new Error('WhatsApp is already linked and connected.');
+      if (!replaceExisting) {
+        throw new Error('WhatsApp is already linked and connected.');
+      }
+      await this.unlink();
+    } else if (
+      this.status === 'awaiting_pairing_code' ||
+      this.status === 'awaiting_qr' ||
+      (replaceExisting && fs.existsSync(path.join(this.sessionDir, 'creds.json')))
+    ) {
+      if (replaceExisting) {
+        await this.unlink();
+      } else {
+        await this.disconnect();
+      }
     }
 
     this.isPairingCodeFlow = true;
@@ -430,17 +465,7 @@ export class BaileysWhatsAppClient extends EventEmitter {
       await this.connect();
     }
 
-    // Wait for socket to be created and ready (Noise handshake / QR phase)
-    const deadline = Date.now() + 12_000;
-    while (Date.now() < deadline) {
-      if ((this.status as ConnectionStatus) === 'connected') {
-        throw new Error('WhatsApp connected before a pairing code was needed.');
-      }
-      if (this.socket && typeof this.socket.requestPairingCode === 'function' && this.qrDataUrl) {
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
+    await this.waitForPairingSocketReady(15_000);
 
     if (!this.socket || typeof this.socket.requestPairingCode !== 'function') {
       this.isPairingCodeFlow = false;
@@ -448,8 +473,15 @@ export class BaileysWhatsAppClient extends EventEmitter {
     }
 
     if (this.socket.authState?.creds?.registered) {
-      this.isPairingCodeFlow = false;
-      throw new Error('This session already has registered credentials. Click "Unlink & Wipe Session" to re-pair.');
+      if (replaceExisting) {
+        await this.unlink();
+        this.isPairingCodeFlow = true;
+        await this.connect();
+        await this.waitForPairingSocketReady(15_000);
+      } else {
+        this.isPairingCodeFlow = false;
+        throw new Error('This session already has registered credentials. Click "Unlink & Wipe Session" to re-pair.');
+      }
     }
 
     try {

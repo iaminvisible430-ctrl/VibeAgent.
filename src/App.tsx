@@ -67,6 +67,7 @@ import {
 import {
   isHomeworkBot880Account,
   phonesMatch,
+  timestampToMillis,
   type AccountLog,
   type AccountMessage,
   type AccountNote,
@@ -692,16 +693,57 @@ export default function App() {
       setAccountNotes([]);
       return;
     }
-    const unsubMsgs = subscribeAccountMessages(activeAccount.id, user.uid, setAccountMessages);
-    const unsubLogs = subscribeAccountLogs(activeAccount.id, user.uid, setAccountLogs);
-    const unsubRules = subscribeContactRules(activeAccount.id, user.uid, setContactRules);
-    const unsubWorkflows = subscribeAccountWorkflows(activeAccount.id, user.uid, setAccountWorkflows);
+    const handleSubErr = (err: Error) => {
+      try {
+        const parsed = JSON.parse(err.message) as { error?: string; operationType?: string; path?: string };
+        setFirestoreError(
+          parsed?.error
+            ? `Firestore (${parsed.operationType || 'read'} on ${parsed.path || 'workspace'}): ${parsed.error}`
+            : err.message
+        );
+      } catch {
+        setFirestoreError(err.message);
+      }
+    };
+
+    const unsubMsgs = subscribeAccountMessages(
+      activeAccount.id,
+      user.uid,
+      setAccountMessages,
+      handleSubErr,
+      activeAccount.phoneNumber
+    );
+    const unsubLogs = subscribeAccountLogs(
+      activeAccount.id,
+      user.uid,
+      setAccountLogs,
+      handleSubErr,
+      activeAccount.phoneNumber
+    );
+    const unsubRules = subscribeContactRules(
+      activeAccount.id,
+      user.uid,
+      setContactRules,
+      handleSubErr
+    );
+    const unsubWorkflows = subscribeAccountWorkflows(
+      activeAccount.id,
+      user.uid,
+      setAccountWorkflows,
+      handleSubErr
+    );
     const unsubWorkflowEntries = subscribeWorkflowEntries(
       activeAccount.id,
       user.uid,
-      setAccountWorkflowEntries
+      setAccountWorkflowEntries,
+      handleSubErr
     );
-    const unsubNotes = subscribeAccountNotes(activeAccount.id, user.uid, setAccountNotes);
+    const unsubNotes = subscribeAccountNotes(
+      activeAccount.id,
+      user.uid,
+      setAccountNotes,
+      handleSubErr
+    );
     return () => {
       unsubMsgs();
       unsubLogs();
@@ -710,7 +752,7 @@ export default function App() {
       unsubWorkflowEntries();
       unsubNotes();
     };
-  }, [user, activeAccount?.id]);
+  }, [user, activeAccount?.id, activeAccount?.phoneNumber]);
 
   // Reset per-account sync cache when switching accounts
   useEffect(() => {
@@ -944,7 +986,10 @@ export default function App() {
     }
     return Array.from(map.values()).sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt);
+      return (
+        Math.max(timestampToMillis(b.updatedAt), timestampToMillis(b.createdAt)) -
+        Math.max(timestampToMillis(a.updatedAt), timestampToMillis(a.createdAt))
+      );
     });
   }, [accountNotes, serverNotes, user, activeAccount, isActiveHomeworkBotAccount, statusData.connectedUser?.id]);
 

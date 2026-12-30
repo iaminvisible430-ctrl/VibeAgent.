@@ -213,10 +213,12 @@ export function McpServerPanel({ activeAccount }: { activeAccount: VibeAccount }
       const redirectUri = `${window.location.origin}/oauth/callback`;
 
       // Step 1: Authorize & receive single-use PKCE authorization code
+      const idToken = await user.getIdToken();
       const approveResp = await fetch('/api/mcp/oauth/approve', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           ownerUid: user.uid,

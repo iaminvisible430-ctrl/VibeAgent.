@@ -151,7 +151,10 @@ export function ConnectionPanel({
       const res = await fetch('/api/pairing-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phoneNumber: digits }),
+        body: JSON.stringify({
+          phoneNumber: digits,
+          replaceExisting: isConnectedToOtherPhone || hasSavedSession || Boolean(pairingCode),
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -341,7 +344,7 @@ export function ConnectionPanel({
           )}
 
           {/* Phone Code Request Form (Single-Device Friendly) */}
-          {status !== 'connected' && pairingMode === 'code' && (
+          {!isConnectedToThisPhone && pairingMode === 'code' && (
             <form onSubmit={handleRequestPairingCode} className="space-y-3">
               <label className="block space-y-1.5 text-xs">
                 <span className="font-bold text-[#063724] dark:text-emerald-100">
@@ -355,7 +358,9 @@ export function ConnectionPanel({
                   className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#0A140F] border border-emerald-300/90 dark:border-emerald-800/70 text-zinc-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
                 />
                 <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Best for single-device mobile users — no camera or screenshot needed.
+                  {isConnectedToOtherPhone
+                    ? 'Clicking below replaces the other linked bridge session and generates a fresh 8-digit pairing code for this number.'
+                    : 'Best for single-device mobile users — no camera or screenshot needed.'}
                 </span>
               </label>
 
@@ -374,6 +379,8 @@ export function ConnectionPanel({
                     <span>
                       {isLoading
                         ? 'Generating Code...'
+                        : isConnectedToOtherPhone
+                        ? 'Switch & Get 8-Digit Code'
                         : pairingCode
                         ? 'Generate New Code'
                         : 'Get 8-Digit Pairing Code'}

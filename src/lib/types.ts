@@ -1,7 +1,12 @@
 export type ManagementMode = 'auto' | 'human_review' | 'hybrid';
 export type PermittedAccountsMode = 'all' | 'allowlist' | 'blocklist';
 export type GroupMessagesMode = 'triggers' | 'all' | 'disabled';
-export type WhatsAppLinkStatus = 'unlinked' | 'awaiting_qr' | 'connected' | 'disconnected';
+export type WhatsAppLinkStatus =
+  | 'unlinked'
+  | 'awaiting_qr'
+  | 'awaiting_pairing_code'
+  | 'connected'
+  | 'disconnected';
 export type MessageDirection = 'received' | 'sent' | 'held';
 export type MessageStatus = 'delivered' | 'held' | 'approved' | 'rejected' | 'logged';
 export type LogLevel = 'info' | 'warn' | 'error' | 'security';

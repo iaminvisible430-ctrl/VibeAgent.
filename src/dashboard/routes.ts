@@ -1149,13 +1149,15 @@ dashboardRouter.get('/qr', (req: Request, res: Response) => {
 });
 
 dashboardRouter.post('/pairing-code', async (req: Request, res: Response) => {
-  const { phoneNumber } = req.body ?? {};
+  const { phoneNumber, replaceExisting } = req.body ?? {};
   if (!phoneNumber || typeof phoneNumber !== 'string') {
     res.status(400).json({ error: 'Phone number with country code is required.' });
     return;
   }
   try {
-    const result = await agentStore.client.requestPairingCode(phoneNumber);
+    const result = await agentStore.client.requestPairingCode(phoneNumber, {
+      replaceExisting: Boolean(replaceExisting),
+    });
     res.json({
       success: true,
       pairingCode: result.code,
