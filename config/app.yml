@@ -1,0 +1,46 @@
+# =====================================================================
+# WhatsApp AI Persona Agent - Application Configuration
+# =====================================================================
+
+server:
+  port: 3000
+  host: "0.0.0.0"
+  dashboard_auth_enabled: false # Set true to enforce BEARER_TOKEN or DASHBOARD_SECRET
+  bind_localhost_only_in_production: false
+  max_request_body_size_kb: 512
+
+whatsapp:
+  connector_type: "baileys" # Real Baileys multi-device WebSocket
+  session_dir: "auth_info_baileys"
+  qr_timeout_seconds: 60
+  max_reconnect_attempts: 5
+  reconnect_base_delay_ms: 3000
+  print_qr_in_terminal: false # Terminal QR disabled to prevent sensitive terminal leaks
+  auto_reconnect: true
+  sync_full_history: false
+
+ai:
+  provider: "gemini" # "gemini", "groq", "openai-compatible"
+  model: "gemini-3.5-flash-lite" # Text / general reply model (Google AI Studio Gemini)
+  vision_model: "gemini-3.5-flash-lite" # Multimodal vision model
+  base_url: "https://api.groq.com/openai/v1" # Fallback OpenAI-compatible / Groq endpoint
+  request_timeout_ms: 25000
+  max_input_tokens: 3000
+  max_output_tokens: 350
+  temperature: 0.7
+  retry_attempts: 2
+  retry_delay_ms: 1500
+
+safety:
+  rate_limit_per_minute_per_contact: 20
+  global_rate_limit_per_minute: 80
+  message_dedup_cache_size: 1000
+  cooldown_seconds_default: 0
+  max_unanswered_streak_per_contact: 15
+  redact_phone_numbers_in_logs: true
+  redact_message_text_in_logs: true
+  enable_emergency_stop: false
+
+storage:
+  history_retention_hours: 24
+  max_log_entries: 500

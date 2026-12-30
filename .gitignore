@@ -1,0 +1,23 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# WhatsApp Baileys session storage and credentials
+auth_info_baileys/
+*.session
+*.session-journal
+session/
+creds.json
+*.key
+*.pem
+
+# Local database and test outputs
+data/
+*.sqlite
+*.db
+

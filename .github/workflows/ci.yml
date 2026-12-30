@@ -1,0 +1,78 @@
+name: CI - Lint, Test and Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Lint, Test & Validate Configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install --prefer-offline
+          else
+            npm install --prefer-offline
+          fi
+
+      - name: Check TypeScript & Syntax
+        run: npm run lint
+
+      - name: Validate YAML Configurations
+        run: |
+          node --import tsx -e '
+            import fs from "node:fs";
+            import YAML from "yaml";
+            import { validatePersonaSchema } from "./src/persona/loader.ts";
+
+            // Validate persona.yml
+            const personaRaw = fs.readFileSync("./config/persona.yml", "utf8");
+            const personaData = YAML.parse(personaRaw);
+            const personaCheck = validatePersonaSchema(personaData);
+            if (!personaCheck.valid) {
+              console.error("config/persona.yml failed validation:\n" + personaCheck.errors.join("\n"));
+              process.exit(1);
+            }
+
+            // Validate app.yml
+            const appRaw = fs.readFileSync("./config/app.yml", "utf8");
+            const appData = YAML.parse(appRaw);
+            if (!appData.server?.port || !appData.whatsapp?.connector_type) {
+              console.error("config/app.yml missing required blocks");
+              process.exit(1);
+            }
+            console.log("YAML configurations validated successfully.");
+          '
+
+      - name: Run Unit & Integration Tests
+        run: npm test
+
+      - name: Build Application
+        run: npm run build
+
+      - name: Upload Build Artifacts
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dashboard-dist
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error

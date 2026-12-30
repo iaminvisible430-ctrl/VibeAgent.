@@ -1,0 +1,6 @@
+{
+  "name": "WhatsApp AI Persona Agent",
+  "description": "Production-ready WhatsApp AI Persona Agent with Baileys Web connection, OpenAI-compatible LLM adapter, editable YAML personas, safety guardrails, and responsive control dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

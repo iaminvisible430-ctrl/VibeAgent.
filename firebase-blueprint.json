@@ -1,0 +1,330 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Google user profile with Free unlimited-accounts plan",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Google account display name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "description": "Private user email address",
+          "maxLength": 160
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Profile avatar URL",
+          "maxLength": 500
+        },
+        "plan": {
+          "type": "string",
+          "description": "Subscription tier (Free plan allows unlimited accounts)",
+          "enum": ["free"]
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Server timestamp when profile was created",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Server timestamp when profile was last updated",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "displayName", "email", "plan", "createdAt", "updatedAt"]
+    },
+    "VibeAccount": {
+      "title": "VibeAccount",
+      "description": "Individual VibeAgent WhatsApp automation account owned by a Google user",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "ownerDisplayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "phoneNumber": { "type": "string", "maxLength": 32 },
+        "deviceLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "agentResponseStyle": { "type": "string", "maxLength": 1200 },
+        "managementMode": { "type": "string", "enum": ["auto", "human_review", "hybrid"] },
+        "permittedAccountsMode": { "type": "string", "enum": ["all", "allowlist", "blocklist"] },
+        "permittedAccounts": { "type": "array", "maxItems": 50, "items": { "type": "string" } },
+        "groupMessagesMode": { "type": "string", "enum": ["triggers", "all", "disabled"] },
+        "groupHashtags": { "type": "array", "maxItems": 15, "items": { "type": "string" } },
+        "permittedGroups": { "type": "array", "maxItems": 50, "items": { "type": "string" } },
+        "customInstructions": { "type": "string", "maxLength": 2000 },
+        "tone": { "type": "string", "maxLength": 80 },
+        "preferredLanguage": { "type": "string", "maxLength": 16 },
+        "cooldownSeconds": { "type": "integer", "minimum": 0, "maximum": 3600 },
+        "autoReplyEnabled": { "type": "boolean" },
+        "emergencyStop": { "type": "boolean" },
+        "whatsappStatus": { "type": "string", "enum": ["unlinked", "awaiting_qr", "connected", "disconnected"] },
+        "queriesCount": { "type": "integer", "minimum": 0 },
+        "receivedCount": { "type": "integer", "minimum": 0 },
+        "sentCount": { "type": "integer", "minimum": 0 },
+        "heldCount": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "accountName",
+        "ownerDisplayName",
+        "deviceLabel",
+        "managementMode",
+        "permittedAccountsMode",
+        "permittedAccounts",
+        "groupMessagesMode",
+        "groupHashtags",
+        "permittedGroups",
+        "cooldownSeconds",
+        "autoReplyEnabled",
+        "emergencyStop",
+        "whatsappStatus",
+        "queriesCount",
+        "receivedCount",
+        "sentCount",
+        "heldCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AccountMessage": {
+      "title": "AccountMessage",
+      "description": "Message ledger record for received, sent, or held messages in an account",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "direction": { "type": "string", "enum": ["received", "sent", "held"] },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "senderPhone": { "type": "string", "maxLength": 32 },
+        "chatType": { "type": "string", "enum": ["direct", "group"] },
+        "groupName": { "type": "string", "maxLength": 80 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "suggestedReply": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["delivered", "held", "approved", "rejected", "logged"] },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "direction",
+        "senderName",
+        "chatType",
+        "body",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AccountLog": {
+      "title": "AccountLog",
+      "description": "Audit log record belonging to a VibeAgent account",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "level": { "type": "string", "enum": ["info", "warn", "error", "security"] },
+        "category": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "accountId", "level", "category", "message", "createdAt"]
+    },
+    "ContactRule": {
+      "title": "ContactRule",
+      "description": "Personalized per-contact permission and custom AI instruction rule",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "contactName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "contactPhone": { "type": "string", "maxLength": 40 },
+        "permission": { "type": "string", "enum": ["permit", "hold", "block"] },
+        "customInstruction": { "type": "string", "maxLength": 1200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "contactName",
+        "permission",
+        "customInstruction",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AccountWorkflow": {
+      "title": "AccountWorkflow",
+      "description": "Custom WhatsApp automation workflow (e.g. #Homework tracker, info saver, or user collector)",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 240 },
+        "enabled": { "type": "boolean" },
+        "pattern": { "type": "string", "enum": ["homework", "save_info", "collect_list", "custom_instruction"] },
+        "audience": { "type": "string", "enum": ["private_owner", "for_users"] },
+        "replyMode": { "type": "string", "enum": ["silent", "acknowledge", "ai_reply"] },
+        "targetMode": { "type": "string", "enum": ["selected_chats", "all_groups", "all_chats"] },
+        "selectedChatJids": { "type": "array", "maxItems": 50, "items": { "type": "string" } },
+        "selectedChatNames": { "type": "array", "maxItems": 50, "items": { "type": "string" } },
+        "triggerMode": { "type": "string", "enum": ["hashtags", "keywords", "all_messages"] },
+        "triggerTags": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+        "queryTags": { "type": "array", "maxItems": 15, "items": { "type": "string" } },
+        "instructionPrompt": { "type": "string", "maxLength": 2000 },
+        "captureOwnMessages": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "name",
+        "enabled",
+        "pattern",
+        "audience",
+        "replyMode",
+        "targetMode",
+        "selectedChatJids",
+        "selectedChatNames",
+        "triggerMode",
+        "triggerTags",
+        "instructionPrompt",
+        "captureOwnMessages",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkflowEntryRecord": {
+      "title": "WorkflowEntryRecord",
+      "description": "Structured summary captured by a custom workflow (group, date, time, subject, info, full summary)",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workflowId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "workflowName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "pattern": { "type": "string", "enum": ["homework", "save_info", "collect_list", "custom_instruction"] },
+        "audience": { "type": "string", "enum": ["private_owner", "for_users"] },
+        "sourceJid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "groupName": { "type": "string", "maxLength": 120 },
+        "isGroup": { "type": "boolean" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "senderPhone": { "type": "string", "maxLength": 40 },
+        "triggerMatched": { "type": "string", "maxLength": 60 },
+        "rawMessage": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "capturedAt": { "type": "integer", "minimum": 0 },
+        "date": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "time": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "dueDate": { "type": "string", "maxLength": 80 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "info": { "type": "string", "maxLength": 500 },
+        "fullSummary": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "replySent": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["new", "reviewed", "completed", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "workflowId",
+        "workflowName",
+        "pattern",
+        "audience",
+        "sourceJid",
+        "sourceName",
+        "isGroup",
+        "senderName",
+        "rawMessage",
+        "capturedAt",
+        "date",
+        "time",
+        "subject",
+        "fullSummary",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AccountNote": {
+      "title": "AccountNote",
+      "description": "Saved personal note from WhatsApp (#SaveNote / Save notes) or Website console",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "source": { "type": "string", "enum": ["whatsapp", "website"] },
+        "sourceName": { "type": "string", "maxLength": 120 },
+        "pinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "title",
+        "content",
+        "source",
+        "pinned",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private Google user profile documents (owner-only read/write)"
+    },
+    "/vibeAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/VibeAccount" },
+      "description": "Unlimited VibeAgent WhatsApp automation accounts owned by authenticated Google users"
+    },
+    "/vibeAccounts/{accountId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AccountMessage" },
+      "description": "Per-account received, sent, and held messages ledger"
+    },
+    "/vibeAccounts/{accountId}/logs/{logId}": {
+      "schema": { "$ref": "#/entities/AccountLog" },
+      "description": "Per-account security and activity audit logs"
+    },
+    "/vibeAccounts/{accountId}/contactRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/ContactRule" },
+      "description": "Per-account contact permissions and personalized instructions"
+    },
+    "/vibeAccounts/{accountId}/workflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/AccountWorkflow" },
+      "description": "Per-account custom workflows (Homework tracker, info savers, user collectors)"
+    },
+    "/vibeAccounts/{accountId}/workflowEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/WorkflowEntryRecord" },
+      "description": "Captured and summarized entries from custom workflows"
+    },
+    "/vibeAccounts/{accountId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/AccountNote" },
+      "description": "Saved Notes stored on the user account from WhatsApp and the Website"
+    }
+  }
+}

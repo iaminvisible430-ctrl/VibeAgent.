@@ -1,0 +1,64 @@
+name: Deploy WhatsApp AI Agent
+
+# ==============================================================================
+# CRITICAL ARCHITECTURAL NOTICE:
+# GitHub-hosted Actions runners are ephemeral, short-lived virtual machines.
+# They CANNOT and MUST NOT be used as a permanent WhatsApp bot runtime:
+# 1. GitHub Actions kills runner jobs after job completion or timeout.
+# 2. WhatsApp Web requires a persistent, long-running WebSocket connection to receive incoming messages.
+# 3. Session credentials stored in a temporary runner will be erased when the job finishes.
+# 4. Never print QR codes or store WhatsApp session keys in Actions logs or artifacts.
+#
+# This workflow is designed to build and DEPLOY the application to a dedicated,
+# long-running host (such as VPS, Docker container, Cloud VM, Railway, or Fly.io)
+# where the Node.js process stays alive continuously with persistent disk storage.
+# ==============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_env:
+        description: 'Deployment Environment'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+          - staging
+
+jobs:
+  deploy:
+    name: Build and Deploy to Persistent Host
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.target_env || 'production' }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install --prefer-offline
+          else
+            npm install --prefer-offline
+          fi
+
+      - name: Run Tests
+        run: npm test
+
+      - name: Build Application
+        run: npm run build
+
+      - name: Deploy to Long-Running Host
+        run: |
+          echo "Deploying to target environment: ${{ github.event.inputs.target_env }}"
+          echo "Verified: Build artifacts generated in dist/"
+          echo "To complete deployment, deploy the container or sync dist/ and server.ts to your VPS/Docker host."
+          echo "Ensure the target host mounts a persistent volume for 'auth_info_baileys/'."

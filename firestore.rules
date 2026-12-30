@@ -1,0 +1,476 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidBoundedStringList(arr, maxItems) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['userId', 'displayName', 'email', 'plan', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'email', 'photoURL', 'plan', 'createdAt', 'updatedAt'])
+        && data.userId == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.email is string && data.email.size() <= 160
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.plan == 'free'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVibeAccount(data, accountId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'accountName', 'ownerDisplayName', 'deviceLabel',
+          'managementMode', 'permittedAccountsMode', 'permittedAccounts',
+          'groupMessagesMode', 'groupHashtags', 'permittedGroups',
+          'cooldownSeconds', 'autoReplyEnabled', 'emergencyStop', 'whatsappStatus',
+          'queriesCount', 'receivedCount', 'sentCount', 'heldCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'accountName', 'ownerDisplayName', 'phoneNumber', 'deviceLabel',
+          'agentResponseStyle', 'managementMode', 'permittedAccountsMode', 'permittedAccounts',
+          'groupMessagesMode', 'groupHashtags', 'permittedGroups', 'customInstructions',
+          'tone', 'preferredLanguage', 'cooldownSeconds', 'autoReplyEnabled', 'emergencyStop',
+          'whatsappStatus', 'queriesCount', 'receivedCount', 'sentCount', 'heldCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == accountId
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.accountName is string && data.accountName.size() >= 1 && data.accountName.size() <= 80
+        && data.ownerDisplayName is string && data.ownerDisplayName.size() >= 1 && data.ownerDisplayName.size() <= 80
+        && (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32))
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 60
+        && (!('agentResponseStyle' in data) || (data.agentResponseStyle is string && data.agentResponseStyle.size() <= 1200))
+        && data.managementMode in ['auto', 'human_review', 'hybrid']
+        && data.permittedAccountsMode in ['all', 'allowlist', 'blocklist']
+        && isValidBoundedStringList(data.permittedAccounts, 50)
+        && data.groupMessagesMode in ['triggers', 'all', 'disabled']
+        && isValidBoundedStringList(data.groupHashtags, 15)
+        && isValidBoundedStringList(data.permittedGroups, 50)
+        && (!('customInstructions' in data) || (data.customInstructions is string && data.customInstructions.size() <= 2000))
+        && (!('tone' in data) || (data.tone is string && data.tone.size() <= 80))
+        && (!('preferredLanguage' in data) || (data.preferredLanguage is string && data.preferredLanguage.size() <= 16))
+        && data.cooldownSeconds is int && data.cooldownSeconds >= 0 && data.cooldownSeconds <= 3600
+        && data.autoReplyEnabled is bool
+        && data.emergencyStop is bool
+        && data.whatsappStatus in ['unlinked', 'awaiting_qr', 'connected', 'disconnected']
+        && data.queriesCount is int && data.queriesCount >= 0
+        && data.receivedCount is int && data.receivedCount >= 0
+        && data.sentCount is int && data.sentCount >= 0
+        && data.heldCount is int && data.heldCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function ownsAccount(accountId) {
+      let acc = get(/databases/$(database)/documents/vibeAccounts/$(accountId));
+      return isSignedIn() && acc != null && acc.data.ownerId == request.auth.uid;
+    }
+
+    function ownsAccountAfter(accountId) {
+      let acc = getAfter(/databases/$(database)/documents/vibeAccounts/$(accountId));
+      return isSignedIn() && acc != null && acc.data.ownerId == request.auth.uid;
+    }
+
+    function isValidAccountMessage(data, accountId) {
+      return data.keys().hasAll([
+          'ownerId', 'accountId', 'direction', 'senderName',
+          'chatType', 'body', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'accountId', 'direction', 'senderName', 'senderPhone',
+          'chatType', 'groupName', 'body', 'suggestedReply', 'status', 'reason',
+          'createdAt', 'updatedAt'
+        ])
+        && data.accountId == accountId
+        && data.ownerId == request.auth.uid
+        && data.direction in ['received', 'sent', 'held']
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+        && (!('senderPhone' in data) || (data.senderPhone is string && data.senderPhone.size() <= 32))
+        && data.chatType in ['direct', 'group']
+        && (!('groupName' in data) || (data.groupName is string && data.groupName.size() <= 80))
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && (!('suggestedReply' in data) || (data.suggestedReply is string && data.suggestedReply.size() <= 2000))
+        && data.status in ['delivered', 'held', 'approved', 'rejected', 'logged']
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 240))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccountLog(data, accountId) {
+      return data.keys().hasAll(['ownerId', 'accountId', 'level', 'category', 'message', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'accountId', 'level', 'category', 'message', 'createdAt'])
+        && data.accountId == accountId
+        && data.ownerId == request.auth.uid
+        && data.level in ['info', 'warn', 'error', 'security']
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidContactRule(data, accountId) {
+      return data.keys().hasAll([
+          'ownerId', 'accountId', 'contactName', 'permission',
+          'customInstruction', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'accountId', 'contactName', 'contactPhone',
+          'permission', 'customInstruction', 'createdAt', 'updatedAt'
+        ])
+        && data.accountId == accountId
+        && data.ownerId == request.auth.uid
+        && data.contactName is string && data.contactName.size() >= 1 && data.contactName.size() <= 80
+        && (!('contactPhone' in data) || (data.contactPhone is string && data.contactPhone.size() <= 40))
+        && data.permission in ['permit', 'hold', 'block']
+        && data.customInstruction is string && data.customInstruction.size() <= 1200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccountWorkflow(data, accountId) {
+      return data.keys().hasAll([
+          'ownerId', 'accountId', 'name', 'enabled', 'pattern', 'audience',
+          'replyMode', 'targetMode', 'selectedChatJids', 'selectedChatNames',
+          'triggerMode', 'triggerTags', 'instructionPrompt', 'captureOwnMessages',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'accountId', 'name', 'description', 'enabled', 'pattern', 'audience',
+          'replyMode', 'targetMode', 'selectedChatJids', 'selectedChatNames',
+          'triggerMode', 'triggerTags', 'queryTags', 'instructionPrompt', 'captureOwnMessages',
+          'createdAt', 'updatedAt'
+        ])
+        && data.accountId == accountId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('description' in data) || (data.description is string && data.description.size() <= 240))
+        && data.enabled is bool
+        && data.pattern in ['homework', 'save_info', 'collect_list', 'custom_instruction']
+        && data.audience in ['private_owner', 'for_users']
+        && data.replyMode in ['silent', 'acknowledge', 'ai_reply']
+        && data.targetMode in ['selected_chats', 'all_groups', 'all_chats']
+        && isValidBoundedStringList(data.selectedChatJids, 50)
+        && isValidBoundedStringList(data.selectedChatNames, 50)
+        && data.triggerMode in ['hashtags', 'keywords', 'all_messages']
+        && isValidBoundedStringList(data.triggerTags, 20)
+        && (!('queryTags' in data) || isValidBoundedStringList(data.queryTags, 15))
+        && data.instructionPrompt is string && data.instructionPrompt.size() <= 2000
+        && data.captureOwnMessages is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkflowEntry(data, accountId) {
+      return data.keys().hasAll([
+          'ownerId', 'accountId', 'workflowId', 'workflowName', 'pattern', 'audience',
+          'sourceJid', 'sourceName', 'isGroup', 'senderName', 'rawMessage',
+          'capturedAt', 'date', 'time', 'subject', 'fullSummary', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'accountId', 'workflowId', 'workflowName', 'pattern', 'audience',
+          'sourceJid', 'sourceName', 'groupName', 'isGroup', 'senderName', 'senderPhone',
+          'triggerMatched', 'rawMessage', 'capturedAt', 'date', 'time', 'dueDate',
+          'subject', 'info', 'fullSummary', 'replySent', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.accountId == accountId
+        && data.ownerId == request.auth.uid
+        && data.workflowId is string && data.workflowId.size() >= 1 && data.workflowId.size() <= 80
+        && data.workflowName is string && data.workflowName.size() >= 1 && data.workflowName.size() <= 80
+        && data.pattern in ['homework', 'save_info', 'collect_list', 'custom_instruction']
+        && data.audience in ['private_owner', 'for_users']
+        && data.sourceJid is string && data.sourceJid.size() >= 1 && data.sourceJid.size() <= 128
+        && data.sourceName is string && data.sourceName.size() >= 1 && data.sourceName.size() <= 120
+        && (!('groupName' in data) || (data.groupName is string && data.groupName.size() <= 120))
+        && data.isGroup is bool
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+        && (!('senderPhone' in data) || (data.senderPhone is string && data.senderPhone.size() <= 40))
+        && (!('triggerMatched' in data) || (data.triggerMatched is string && data.triggerMatched.size() <= 60))
+        && data.rawMessage is string && data.rawMessage.size() >= 1 && data.rawMessage.size() <= 2000
+        && data.capturedAt is int && data.capturedAt >= 0
+        && data.date is string && data.date.size() >= 1 && data.date.size() <= 60
+        && data.time is string && data.time.size() >= 1 && data.time.size() <= 40
+        && (!('dueDate' in data) || (data.dueDate is string && data.dueDate.size() <= 80))
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
+        && (!('info' in data) || (data.info is string && data.info.size() <= 500))
+        && data.fullSummary is string && data.fullSummary.size() >= 1 && data.fullSummary.size() <= 1200
+        && (!('replySent' in data) || (data.replySent is string && data.replySent.size() <= 500))
+        && data.status in ['new', 'reviewed', 'completed', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccountNote(data, accountId) {
+      return data.keys().hasAll([
+          'ownerId', 'accountId', 'title', 'content', 'source', 'pinned',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'accountId', 'title', 'content', 'source', 'sourceName', 'pinned',
+          'createdAt', 'updatedAt'
+        ])
+        && data.accountId == accountId
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 2000
+        && data.source in ['whatsapp', 'website']
+        && (!('sourceName' in data) || (data.sourceName is string && data.sourceName.size() <= 120))
+        && data.pinned is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Private Google User Profiles
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isEmailVerified()
+        && isOwner(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isEmailVerified()
+        && isOwner(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.plan == resource.data.plan
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. Unlimited VibeAgent Accounts per Google User
+    match /vibeAccounts/{accountId} {
+      allow get: if isValidId(accountId) && isOwner(resource.data.ownerId);
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(accountId)
+        && isEmailVerified()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidVibeAccount(request.resource.data, accountId)
+        && request.resource.data.queriesCount == 0
+        && request.resource.data.receivedCount == 0
+        && request.resource.data.sentCount == 0
+        && request.resource.data.heldCount == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(accountId)
+        && isEmailVerified()
+        && isOwner(resource.data.ownerId)
+        && isValidVibeAccount(request.resource.data, accountId)
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'accountName', 'ownerDisplayName', 'phoneNumber', 'deviceLabel',
+          'agentResponseStyle', 'managementMode', 'permittedAccountsMode', 'permittedAccounts',
+          'groupMessagesMode', 'groupHashtags', 'permittedGroups', 'customInstructions',
+          'tone', 'preferredLanguage', 'cooldownSeconds', 'autoReplyEnabled', 'emergencyStop',
+          'whatsappStatus', 'queriesCount', 'receivedCount', 'sentCount', 'heldCount',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(accountId)
+        && isEmailVerified()
+        && isOwner(resource.data.ownerId);
+
+      // Subcollection: Messages Ledger (received / sent / held)
+      match /messages/{messageId} {
+        allow get: if isValidId(accountId) && isValidId(messageId)
+          && isOwner(resource.data.ownerId) && ownsAccount(accountId);
+        allow list: if isValidId(accountId)
+          && isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(accountId) && isValidId(messageId)
+          && isEmailVerified()
+          && ownsAccount(accountId)
+          && isValidAccountMessage(request.resource.data, accountId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isValidId(accountId) && isValidId(messageId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId)
+          && isValidAccountMessage(request.resource.data, accountId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.accountId == resource.data.accountId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'direction', 'status', 'suggestedReply', 'updatedAt'
+          ]);
+        allow delete: if isValidId(accountId) && isValidId(messageId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId);
+      }
+
+      // Subcollection: Per-Account Audit Logs
+      match /logs/{logId} {
+        allow get: if isValidId(accountId) && isValidId(logId)
+          && isOwner(resource.data.ownerId) && ownsAccount(accountId);
+        allow list: if isValidId(accountId)
+          && isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(accountId) && isValidId(logId)
+          && isEmailVerified()
+          && ownsAccountAfter(accountId)
+          && isValidAccountLog(request.resource.data, accountId)
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(accountId) && isValidId(logId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId);
+      }
+
+      // Subcollection: Personalized Contact Rules
+      match /contactRules/{ruleId} {
+        allow get: if isValidId(accountId) && isValidId(ruleId)
+          && isOwner(resource.data.ownerId) && ownsAccount(accountId);
+        allow list: if isValidId(accountId)
+          && isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(accountId) && isValidId(ruleId)
+          && isEmailVerified()
+          && ownsAccount(accountId)
+          && isValidContactRule(request.resource.data, accountId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isValidId(accountId) && isValidId(ruleId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId)
+          && isValidContactRule(request.resource.data, accountId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.accountId == resource.data.accountId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'contactName', 'contactPhone', 'permission', 'customInstruction', 'updatedAt'
+          ]);
+        allow delete: if isValidId(accountId) && isValidId(ruleId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId);
+      }
+
+      // Subcollection: Custom Workflows (Homework Bot, Info Savers, User Collectors)
+      match /workflows/{workflowId} {
+        allow get: if isValidId(accountId) && isValidId(workflowId)
+          && isOwner(resource.data.ownerId) && ownsAccount(accountId);
+        allow list: if isValidId(accountId)
+          && isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(accountId) && isValidId(workflowId)
+          && isEmailVerified()
+          && ownsAccount(accountId)
+          && isValidAccountWorkflow(request.resource.data, accountId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isValidId(accountId) && isValidId(workflowId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId)
+          && isValidAccountWorkflow(request.resource.data, accountId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.accountId == resource.data.accountId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'description', 'enabled', 'pattern', 'audience', 'replyMode',
+            'targetMode', 'selectedChatJids', 'selectedChatNames', 'triggerMode',
+            'triggerTags', 'queryTags', 'instructionPrompt', 'captureOwnMessages', 'updatedAt'
+          ]);
+        allow delete: if isValidId(accountId) && isValidId(workflowId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId);
+      }
+
+      // Subcollection: Captured Workflow Entries
+      match /workflowEntries/{entryId} {
+        allow get: if isValidId(accountId) && isValidId(entryId)
+          && isOwner(resource.data.ownerId) && ownsAccount(accountId);
+        allow list: if isValidId(accountId)
+          && isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(accountId) && isValidId(entryId)
+          && isEmailVerified()
+          && ownsAccount(accountId)
+          && isValidWorkflowEntry(request.resource.data, accountId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isValidId(accountId) && isValidId(entryId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId)
+          && isValidWorkflowEntry(request.resource.data, accountId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.accountId == resource.data.accountId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'updatedAt'
+          ]);
+        allow delete: if isValidId(accountId) && isValidId(entryId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId);
+      }
+
+      // Subcollection: Save Notes (WhatsApp + Website persistent notes)
+      match /notes/{noteId} {
+        allow get: if isValidId(accountId) && isValidId(noteId)
+          && isOwner(resource.data.ownerId) && ownsAccount(accountId);
+        allow list: if isValidId(accountId)
+          && isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(accountId) && isValidId(noteId)
+          && isEmailVerified()
+          && ownsAccount(accountId)
+          && isValidAccountNote(request.resource.data, accountId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isValidId(accountId) && isValidId(noteId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId)
+          && isValidAccountNote(request.resource.data, accountId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.accountId == resource.data.accountId
+          && request.resource.data.source == resource.data.source
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'title', 'content', 'pinned', 'updatedAt'
+          ]);
+        allow delete: if isValidId(accountId) && isValidId(noteId)
+          && isEmailVerified()
+          && isOwner(resource.data.ownerId)
+          && ownsAccount(accountId);
+      }
+    }
+  }
+}
