@@ -66,6 +66,7 @@ import {
 } from './lib/accountsService.ts';
 import {
   isHomeworkBot880Account,
+  phonesMatch,
   type AccountLog,
   type AccountMessage,
   type AccountNote,
@@ -115,10 +116,18 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Firestore user accounts (unlimited on Free plan)
+  // Workspace user accounts (persisted on server disk + localStorage cache)
   const [accounts, setAccounts] = useState<VibeAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
-  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(() => {
+    try {
+      return typeof window !== 'undefined'
+        ? window.localStorage.getItem('vibeagent_selected_account_id')
+        : null;
+    } catch {
+      return null;
+    }
+  });
   const [accountMessages, setAccountMessages] = useState<AccountMessage[]>([]);
   const [accountLogs, setAccountLogs] = useState<AccountLog[]>([]);
   const [contactRules, setContactRules] = useState<ContactRule[]>([]);
@@ -131,6 +140,8 @@ export default function App() {
   const [serverMessages, setServerMessages] = useState<
     Array<{
       id: string;
+      accountId?: string;
+      accountPhone?: string;
       direction: 'received' | 'sent' | 'held';
       holdCategory?: 'emergency' | 'financial' | 'item_request' | 'sensitive';
       senderName: string;
@@ -149,6 +160,8 @@ export default function App() {
   const [serverLogs, setServerLogs] = useState<
     Array<{
       id: string;
+      accountId?: string;
+      accountPhone?: string;
       timestamp: number;
       level: 'info' | 'warn' | 'error' | 'security';
       category: string;
@@ -160,6 +173,8 @@ export default function App() {
   const [serverNotes, setServerNotes] = useState<
     Array<{
       id: string;
+      accountId?: string;
+      accountPhone?: string;
       title: string;
       content: string;
       source: 'whatsapp' | 'website';
@@ -588,22 +603,67 @@ export default function App() {
     [accounts, selectedAccountId]
   );
 
+  useEffect(() => {
+    try {
+      if (typeof window === 'undefined') return;
+      if (activeAccount?.id) {
+        window.localStorage.setItem('vibeagent_selected_account_id', activeAccount.id);
+      } else {
+        window.localStorage.removeItem('vibeagent_selected_account_id');
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activeAccount?.id]);
+
   const isActiveHomeworkBotAccount = useMemo(
     () => isHomeworkBot880Account(activeAccount),
     [activeAccount]
   );
 
-  // Sync +8801938463001 Homework Bot & Receive-Only Mode only when an account on that phone number is active
+  const doesServerRecordBelongToActiveAccount = (record: {
+    accountId?: string;
+    accountPhone?: string;
+  }): boolean => {
+    if (!activeAccount) return false;
+    if (record.accountId) {
+      return record.accountId === activeAccount.id;
+    }
+    if (record.accountPhone) {
+      return phonesMatch(record.accountPhone, activeAccount.phoneNumber);
+    }
+    const connectedId = statusData.connectedUser?.id;
+    return Boolean(connectedId && phonesMatch(connectedId, activeAccount.phoneNumber));
+  };
+
+  const isActiveAccountWhatsappMatched = useMemo(() => {
+    if (!activeAccount) return false;
+    const connectedId = statusData.connectedUser?.id;
+    if (!connectedId) return false;
+    return phonesMatch(connectedId, activeAccount.phoneNumber);
+  }, [activeAccount, statusData.connectedUser?.id]);
+
+  // Sync +8801938463001 Homework Bot & active account context to backend store
   useEffect(() => {
     const syncKey = activeAccount
-      ? `${activeAccount.id}:${isActiveHomeworkBotAccount ? '1' : '0'}`
+      ? `${activeAccount.id}:${activeAccount.phoneNumber}:${isActiveHomeworkBotAccount ? '1' : '0'}`
       : 'none:0';
     if (lastSyncedHomeworkBotKeyRef.current === syncKey) return;
     lastSyncedHomeworkBotKeyRef.current = syncKey;
     void fetch('/api/automation/homework-bot-880', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ active: isActiveHomeworkBotAccount }),
+      body: JSON.stringify({
+        active: isActiveHomeworkBotAccount,
+        account: activeAccount
+          ? {
+              accountId: activeAccount.id,
+              accountName: activeAccount.accountName,
+              ownerDisplayName: activeAccount.ownerDisplayName,
+              phoneNumber: activeAccount.phoneNumber,
+            }
+          : null,
+      }),
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -619,7 +679,7 @@ export default function App() {
         }
       })
       .catch(() => {});
-  }, [activeAccount?.id, isActiveHomeworkBotAccount]);
+  }, [activeAccount?.id, activeAccount?.phoneNumber, isActiveHomeworkBotAccount]);
 
   // Subscribe to active account subcollections
   useEffect(() => {
@@ -660,13 +720,16 @@ export default function App() {
     syncedNoteIdsRef.current.clear();
   }, [activeAccount?.id]);
 
-  // Hydrate Firestore workflows missing from server engine so reloads keep watching seamlessly
+  // Hydrate workspace workflows missing from server engine so reloads keep watching seamlessly
   useEffect(() => {
     if (!user || !activeAccount || accountWorkflows.length === 0) return;
     for (const wf of accountWorkflows) {
+      if ((wf.id === 'wf_hw_8801938463001' || wf.id === 'wf_notes_8801938463001') && !isActiveHomeworkBotAccount) {
+        continue;
+      }
       const hydrationKey = `${activeAccount.id}:${wf.id}`;
       if (hydratedWorkflowToServerRef.current.has(hydrationKey)) continue;
-      if (serverWorkflows.some((sw) => sw.id === wf.id)) {
+      if (serverWorkflows.some((sw) => sw.id === wf.id && doesServerRecordBelongToActiveAccount(sw))) {
         hydratedWorkflowToServerRef.current.add(hydrationKey);
         continue;
       }
@@ -674,56 +737,67 @@ export default function App() {
       void fetch('/api/workflows', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(wf),
+        body: JSON.stringify({
+          ...wf,
+          accountId: wf.accountId || activeAccount.id,
+          accountPhone: wf.accountPhone || activeAccount.phoneNumber,
+        }),
       }).catch(() => {});
     }
-  }, [user, activeAccount, accountWorkflows, serverWorkflows]);
+  }, [user, activeAccount, accountWorkflows, serverWorkflows, isActiveHomeworkBotAccount]);
 
-  // Idempotently persist real Baileys messages into the active Firestore account
+  // Idempotently persist real Baileys messages belonging ONLY to the active account
   useEffect(() => {
     if (!user || !activeAccount || serverMessages.length === 0) return;
-    const toSync = serverMessages.filter(
-      (m) => !syncedMsgIdsRef.current.has(m.id) && !accountMessages.some((fm) => fm.id === `srv_${m.id}`)
-    );
+    const toSync = serverMessages
+      .filter((m) => doesServerRecordBelongToActiveAccount(m))
+      .filter(
+        (m) => !syncedMsgIdsRef.current.has(m.id) && !accountMessages.some((fm) => fm.id === `srv_${m.id}`)
+      );
     if (toSync.length === 0) return;
     for (const msg of toSync.slice(0, 30)) {
       syncedMsgIdsRef.current.add(msg.id);
       void syncServerMessageToFirestore(activeAccount.id, user.uid, msg);
     }
-  }, [user, activeAccount, serverMessages, accountMessages]);
+  }, [user, activeAccount, serverMessages, accountMessages, statusData.connectedUser?.id]);
 
-  // Idempotently persist captured workflow summaries into active Firestore account
+  // Idempotently persist captured workflow summaries belonging ONLY to active account
   useEffect(() => {
     if (!user || !activeAccount || serverWorkflowEntries.length === 0) return;
-    const toSync = serverWorkflowEntries.filter(
-      (e) =>
-        !syncedWorkflowEntryIdsRef.current.has(e.id) &&
-        !accountWorkflowEntries.some((fe) => fe.id === e.id)
-    );
+    const toSync = serverWorkflowEntries
+      .filter((e) => doesServerRecordBelongToActiveAccount(e))
+      .filter(
+        (e) =>
+          !syncedWorkflowEntryIdsRef.current.has(e.id) &&
+          !accountWorkflowEntries.some((fe) => fe.id === e.id)
+      );
     if (toSync.length === 0) return;
     for (const entry of toSync.slice(0, 30)) {
       syncedWorkflowEntryIdsRef.current.add(entry.id);
       void syncWorkflowEntryToFirestore(activeAccount.id, user.uid, entry);
     }
-  }, [user, activeAccount, serverWorkflowEntries, accountWorkflowEntries]);
+  }, [user, activeAccount, serverWorkflowEntries, accountWorkflowEntries, statusData.connectedUser?.id]);
 
-  // Idempotently persist WhatsApp Save Notes into active Firestore account
+  // Idempotently persist WhatsApp Save Notes belonging ONLY to active account
   useEffect(() => {
     if (!user || !activeAccount || serverNotes.length === 0) return;
-    const toSync = serverNotes.filter(
-      (n) => !syncedNoteIdsRef.current.has(n.id) && !accountNotes.some((fn) => fn.id === n.id)
-    );
+    const toSync = serverNotes
+      .filter((n) => doesServerRecordBelongToActiveAccount(n))
+      .filter(
+        (n) => !syncedNoteIdsRef.current.has(n.id) && !accountNotes.some((fn) => fn.id === n.id)
+      );
     if (toSync.length === 0) return;
     for (const note of toSync.slice(0, 30)) {
       syncedNoteIdsRef.current.add(note.id);
       void syncServerNoteToFirestore(activeAccount.id, user.uid, note);
     }
-  }, [user, activeAccount, serverNotes, accountNotes]);
+  }, [user, activeAccount, serverNotes, accountNotes, statusData.connectedUser?.id]);
 
-  // Idempotently persist real Baileys audit/security logs into the active Firestore account
+  // Idempotently persist real Baileys audit/security logs belonging ONLY to active account
   useEffect(() => {
     if (!user || !activeAccount || serverLogs.length === 0) return;
     const toSync = serverLogs
+      .filter((l) => doesServerRecordBelongToActiveAccount(l))
       .filter((l) => l.level === 'security' || l.level === 'warn' || l.level === 'error' || l.category === 'whatsapp' || l.category === 'ai')
       .filter((l) => !syncedLogIdsRef.current.has(l.id) && !accountLogs.some((fl) => fl.id === `srv_${l.id}`));
     if (toSync.length === 0) return;
@@ -731,9 +805,9 @@ export default function App() {
       syncedLogIdsRef.current.add(log.id);
       void syncServerLogToFirestore(activeAccount.id, user.uid, log);
     }
-  }, [user, activeAccount, serverLogs, accountLogs]);
+  }, [user, activeAccount, serverLogs, accountLogs, statusData.connectedUser?.id]);
 
-  // Merge Firestore + live persisted server messages cleanly (deduplicated by deterministic srv_ ID)
+  // Merge account + live persisted server messages cleanly (strictly scoped to active account)
   const mergedMessages = useMemo<AccountMessage[]>(() => {
     const map = new Map<string, AccountMessage>();
     for (const m of accountMessages) {
@@ -741,6 +815,7 @@ export default function App() {
     }
     if (user && activeAccount) {
       for (const sm of serverMessages) {
+        if (!doesServerRecordBelongToActiveAccount(sm)) continue;
         const key = `srv_${sm.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
         const existing = map.get(key);
         if (!existing) {
@@ -783,7 +858,7 @@ export default function App() {
       const bm = typeof b.createdAt === 'number' ? b.createdAt : (b.createdAt as { toMillis?: () => number })?.toMillis?.() ?? 0;
       return bm - am;
     });
-  }, [accountMessages, serverMessages, user, activeAccount]);
+  }, [accountMessages, serverMessages, user, activeAccount, statusData.connectedUser?.id]);
 
   const mergedLogs = useMemo<AccountLog[]>(() => {
     const map = new Map<string, AccountLog>();
@@ -792,6 +867,7 @@ export default function App() {
     }
     if (user && activeAccount) {
       for (const sl of serverLogs) {
+        if (!doesServerRecordBelongToActiveAccount(sl)) continue;
         const key = `srv_${sl.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
         if (!map.has(key)) {
           map.set(key, {
@@ -811,7 +887,7 @@ export default function App() {
       const bm = typeof b.createdAt === 'number' ? b.createdAt : (b.createdAt as { toMillis?: () => number })?.toMillis?.() ?? 0;
       return bm - am;
     });
-  }, [accountLogs, serverLogs, user, activeAccount]);
+  }, [accountLogs, serverLogs, user, activeAccount, statusData.connectedUser?.id]);
 
   const mergedWorkflows = useMemo<CustomWorkflow[]>(() => {
     const map = new Map<string, CustomWorkflow>();
@@ -822,10 +898,11 @@ export default function App() {
     }
     for (const swf of serverWorkflows) {
       if (!isActiveHomeworkBotAccount && homeworkBotPresetIds.has(swf.id)) continue;
+      if (!doesServerRecordBelongToActiveAccount(swf) && !homeworkBotPresetIds.has(swf.id)) continue;
       map.set(swf.id, swf);
     }
     return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [accountWorkflows, serverWorkflows, isActiveHomeworkBotAccount]);
+  }, [accountWorkflows, serverWorkflows, isActiveHomeworkBotAccount, activeAccount, statusData.connectedUser?.id]);
 
   const mergedWorkflowEntries = useMemo<WorkflowEntry[]>(() => {
     const map = new Map<string, WorkflowEntry>();
@@ -833,10 +910,11 @@ export default function App() {
       map.set(entry.id, entry);
     }
     for (const se of serverWorkflowEntries) {
+      if (!doesServerRecordBelongToActiveAccount(se)) continue;
       map.set(se.id, se);
     }
     return Array.from(map.values()).sort((a, b) => b.capturedAt - a.capturedAt);
-  }, [accountWorkflowEntries, serverWorkflowEntries]);
+  }, [accountWorkflowEntries, serverWorkflowEntries, activeAccount, statusData.connectedUser?.id]);
 
   const mergedNotes = useMemo<AccountNote[]>(() => {
     const map = new Map<string, AccountNote>();
@@ -847,6 +925,7 @@ export default function App() {
     if (user && activeAccount) {
       for (const sn of serverNotes) {
         if (!isActiveHomeworkBotAccount && sn.id === 'note_welcome_8801938463001') continue;
+        if (!doesServerRecordBelongToActiveAccount(sn)) continue;
         if (!map.has(sn.id)) {
           map.set(sn.id, {
             id: sn.id,
@@ -867,7 +946,7 @@ export default function App() {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt);
     });
-  }, [accountNotes, serverNotes, user, activeAccount, isActiveHomeworkBotAccount]);
+  }, [accountNotes, serverNotes, user, activeAccount, isActiveHomeworkBotAccount, statusData.connectedUser?.id]);
 
   const handleOpenConsole = (tab: ConsoleTab = 'dashboard') => {
     setActiveTab(tab);
@@ -1095,14 +1174,16 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         id: noteId,
+        accountId: activeAccount?.id,
+        accountPhone: activeAccount?.phoneNumber,
         title: input.title,
         content: input.content,
         source: 'website',
         sourceName: 'Website Console',
         pinned: input.pinned,
       }),
-    });
-    if (res.ok) {
+    }).catch(() => null);
+    if (res && res.ok) {
       const data = await res.json();
       if (Array.isArray(data.notes)) setServerNotes(data.notes);
     }
@@ -1154,16 +1235,45 @@ export default function App() {
     instructionPrompt: string;
     captureOwnMessages: boolean;
   }): Promise<CustomWorkflow | void> => {
+    const fallbackWorkflow: CustomWorkflow = {
+      id: input.id || `wf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      accountId: activeAccount?.id,
+      accountPhone: activeAccount?.phoneNumber,
+      name: input.name,
+      description: input.description,
+      enabled: input.enabled,
+      pattern: input.pattern,
+      audience: input.audience,
+      replyMode: input.replyMode,
+      targetMode: input.targetMode,
+      selectedChats: input.selectedChats,
+      triggerMode: input.triggerMode,
+      triggerTags: input.triggerTags,
+      queryTags: input.queryTags,
+      instructionPrompt: input.instructionPrompt,
+      captureOwnMessages: input.captureOwnMessages,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
     const res = await fetch('/api/workflows', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    if (Array.isArray(data.workflows)) setServerWorkflows(data.workflows);
-    const saved = data.workflow as CustomWorkflow | undefined;
-    if (saved && user && activeAccount) {
+      body: JSON.stringify({
+        ...input,
+        id: fallbackWorkflow.id,
+        accountId: activeAccount?.id,
+        accountPhone: activeAccount?.phoneNumber,
+      }),
+    }).catch(() => null);
+
+    let saved: CustomWorkflow = fallbackWorkflow;
+    if (res && res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.workflows)) setServerWorkflows(data.workflows);
+      if (data.workflow) saved = data.workflow as CustomWorkflow;
+    }
+    if (user && activeAccount) {
       await saveAccountWorkflow(activeAccount.id, user.uid, saved).catch(() => {});
     }
     return saved;
@@ -1559,8 +1669,14 @@ export default function App() {
               logs={mergedLogs}
               contactRules={contactRules}
               notes={mergedNotes}
-              whatsappStatus={statusData.status}
-              hasSavedSession={statusData.hasSavedSession}
+              whatsappStatus={
+                statusData.status === 'connected'
+                  ? isActiveAccountWhatsappMatched
+                    ? 'connected'
+                    : activeAccount.whatsappStatus
+                  : statusData.status
+              }
+              hasSavedSession={isActiveAccountWhatsappMatched && Boolean(statusData.hasSavedSession)}
               isAutoReplyEnabled={statusData.isAutoReplyEnabled}
               isEmergencyStop={statusData.isEmergencyStop}
               isReceiveOnlyMode={Boolean(statusData.isReceiveOnlyMode)}

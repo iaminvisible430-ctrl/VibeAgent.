@@ -111,6 +111,8 @@ describe('Custom Workflows & #Homework Bot Suite', () => {
     const prevEnabled = agentStore.isAutoReplyEnabled;
     const prevStop = agentStore.isEmergencyStop;
     const prevResumeAt = agentStore.autoResumeAt;
+    const prevLogs = [...agentStore.logs];
+    const prevEntries = [...agentStore.workflowEntries];
 
     const testGroupJid = `1203630999888${Math.floor(Math.random() * 900 + 100)}@g.us`;
     const testMsgId = `WF_E2E_MSG_${Date.now()}`;
@@ -168,12 +170,13 @@ describe('Custom Workflows & #Homework Bot Suite', () => {
       assert.ok(captured.fullSummary.includes('Science Class 10'));
     } finally {
       agentStore.deleteWorkflow(testWorkflowId);
-      agentStore.workflowEntries = agentStore.workflowEntries.filter(
-        (e) => e.workflowId !== testWorkflowId
+      agentStore.workflowEntries = prevEntries.filter(
+        (e) => e.workflowId !== testWorkflowId && !e.id.includes(testMsgId)
       );
       agentStore.activityMessages = agentStore.activityMessages.filter(
         (m) => !m.id.includes(testMsgId)
       );
+      agentStore.logs = prevLogs;
       agentStore.directory.delete(testGroupJid);
       agentStore.contacts.delete(testGroupJid);
       agentStore.conversationHistory.delete(testGroupJid);
@@ -182,6 +185,7 @@ describe('Custom Workflows & #Homework Bot Suite', () => {
         emergencyStop: prevStop,
         autoResumeAt: prevResumeAt,
       });
+      agentStore.persistNow();
     }
   });
 
@@ -196,6 +200,7 @@ describe('Custom Workflows & #Homework Bot Suite', () => {
     const prevStop = agentStore.isEmergencyStop;
     const prevReceiveOnly = agentStore.isReceiveOnlyMode;
     const prevResumeAt = agentStore.autoResumeAt;
+    const prevLogs = [...agentStore.logs];
     const hadPresetBefore = agentStore.workflows.some((w) => w.id === 'wf_hw_8801938463001');
 
     // Gated by default until user adds/activates an account on +8801938463001
@@ -316,6 +321,7 @@ describe('Custom Workflows & #Homework Bot Suite', () => {
       agentStore.contacts.delete('8801711002233@s.whatsapp.net');
       agentStore.conversationHistory.delete(testGroupJid);
       agentStore.conversationHistory.delete('8801711002233@s.whatsapp.net');
+      agentStore.logs = prevLogs;
       agentStore.setAutomationState({
         enabled: prevEnabled,
         emergencyStop: prevStop,
@@ -323,6 +329,7 @@ describe('Custom Workflows & #Homework Bot Suite', () => {
         autoResumeAt: prevResumeAt,
       });
       agentStore.syncHomeworkBot880AccountState(hadPresetBefore);
+      agentStore.persistNow();
     }
   });
 });

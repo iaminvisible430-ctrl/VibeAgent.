@@ -13,6 +13,7 @@ import {
   Copy,
   Check,
 } from 'lucide-react';
+import { phonesMatch } from '../lib/types';
 
 interface ConnectionPanelProps {
   status: string;
@@ -54,8 +55,16 @@ export function ConnectionPanel({
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const isConnectedToOtherPhone = Boolean(
+    status === 'connected' &&
+      defaultPhone &&
+      connectedUser?.id &&
+      !phonesMatch(connectedUser.id, defaultPhone)
+  );
+  const isConnectedToThisPhone = status === 'connected' && !isConnectedToOtherPhone;
+
   useEffect(() => {
-    if (defaultPhone && !phoneInput) {
+    if (defaultPhone) {
       setPhoneInput(defaultPhone);
     }
   }, [defaultPhone]);
@@ -239,10 +248,15 @@ export function ConnectionPanel({
               Current State
             </div>
             <div className="flex items-center gap-2 text-sm font-bold text-[#063724] dark:text-white">
-              {status === 'connected' ? (
+              {isConnectedToThisPhone ? (
                 <>
                   <CheckCircle2 className="w-4 h-4 text-[#15803D] dark:text-emerald-400" />
                   <span>Linked &amp; Connected</span>
+                </>
+              ) : isConnectedToOtherPhone ? (
+                <>
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                  <span>Not Linked to This Number</span>
                 </>
               ) : status === 'awaiting_pairing_code' ? (
                 <>
@@ -273,11 +287,20 @@ export function ConnectionPanel({
             </div>
 
             {connectedUser && (
-              <div className="mt-3 pt-3 border-t border-emerald-950/8 dark:border-emerald-900/40 text-xs text-zinc-600 dark:text-zinc-300">
-                <span className="font-semibold text-[#063724] dark:text-emerald-200">
-                  Linked Account:
-                </span>{' '}
-                {connectedUser.name} ({connectedUser.id.replace('@s.whatsapp.net', '')})
+              <div className="mt-3 pt-3 border-t border-emerald-950/8 dark:border-emerald-900/40 text-xs text-zinc-600 dark:text-zinc-300 space-y-1.5">
+                <div>
+                  <span className="font-semibold text-[#063724] dark:text-emerald-200">
+                    {isConnectedToOtherPhone ? 'Bridge Currently Linked To:' : 'Linked Account:'}
+                  </span>{' '}
+                  {connectedUser.name} ({connectedUser.id.replace('@s.whatsapp.net', '')})
+                </div>
+                {isConnectedToOtherPhone && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                    The active WhatsApp session is paired to another phone number, not{' '}
+                    <span className="font-mono font-semibold">{defaultPhone}</span>. Logs and messages
+                    for that number remain isolated. Unlink the current bridge below to pair this account.
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -450,7 +473,7 @@ export function ConnectionPanel({
         <div className="relative flex flex-col items-center justify-center p-6 rounded-2xl border border-emerald-200/80 dark:border-emerald-900/50 bg-gradient-to-br from-emerald-50/75 via-white to-emerald-50/40 dark:from-[#0C1D15] dark:via-[#111915] dark:to-[#0A140F] min-h-[290px] overflow-hidden">
           <div className="absolute inset-0 bg-dot-subtle opacity-45 pointer-events-none" />
           <div className="relative z-10 w-full flex flex-col items-center justify-center">
-            {status === 'connected' ? (
+            {isConnectedToThisPhone ? (
               <div className="text-center space-y-3">
                 <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-100 via-white to-emerald-50 dark:from-emerald-900/80 dark:to-emerald-950 border border-emerald-300 dark:border-emerald-700 text-[#15803D] dark:text-emerald-300 flex items-center justify-center mx-auto shadow-[0_10px_24px_-8px_rgba(22,163,74,0.45)]">
                   <ShieldCheck className="w-8 h-8" />
@@ -462,6 +485,25 @@ export function ConnectionPanel({
                   <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1 max-w-xs leading-relaxed">
                     Connected to WhatsApp Web. Your agent is actively listening according to your
                     rules.
+                  </p>
+                </div>
+              </div>
+            ) : isConnectedToOtherPhone ? (
+              <div className="text-center space-y-3 max-w-xs">
+                <div className="w-16 h-16 rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-600 dark:text-amber-300 flex items-center justify-center mx-auto shadow-xs">
+                  <WifiOff className="w-8 h-8" />
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-[#063724] dark:text-white">
+                    Different Number Linked
+                  </h4>
+                  <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1 leading-relaxed">
+                    Currently linked to{' '}
+                    <span className="font-mono font-semibold">
+                      +{connectedUser?.id.replace(/:.*$/, '').replace(/@.*$/, '')}
+                    </span>
+                    . Unlink the current bridge on the left to pair{' '}
+                    <span className="font-mono font-semibold">{defaultPhone}</span>.
                   </p>
                 </div>
               </div>

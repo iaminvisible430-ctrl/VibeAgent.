@@ -52,6 +52,7 @@ describe('PKCE OAuth 2.0 & 50-Tool MCP Server Suite', () => {
     const createdTokenIds: string[] = [];
     const createdNoteIds: string[] = [];
     const syntheticMsgMarker = `MCP_TEST_${Date.now()}`;
+    const prevLogs = [...agentStore.logs];
 
     try {
       // 1. OAuth Discovery Metadata (RFC 8414 & RFC 9728)
@@ -348,6 +349,7 @@ describe('PKCE OAuth 2.0 & 50-Tool MCP Server Suite', () => {
       );
       agentStore.contacts.delete('8801711112222@s.whatsapp.net');
       agentStore.conversationHistory.delete('8801711112222@s.whatsapp.net');
+      agentStore.logs = prevLogs;
       agentStore.persistNow();
       await srv.close();
     }

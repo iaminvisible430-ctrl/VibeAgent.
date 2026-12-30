@@ -1,6 +1,7 @@
 import {
   CLIENT_DEFAULT_880_WORKFLOWS,
   HOMEWORK_BOT_PHONE,
+  phonesMatch,
   timestampToMillis,
   type AccountLog,
   type AccountMessage,
@@ -37,9 +38,11 @@ interface LocalDbState {
   workflows: Record<string, Record<string, CustomWorkflow & { ownerId?: string }>>;
   workflowEntries: Record<string, Record<string, WorkflowEntry & { ownerId?: string }>>;
   notes: Record<string, Record<string, AccountNote>>;
+  deletedAccountIds?: Record<string, number>;
 }
 
 const LOCAL_DB_STORAGE_KEY = 'vibeagent_local_db_v1';
+const LEGACY_SHARED_SESSION_PHONE = '8801782242874';
 
 function createEmptyDb(): LocalDbState {
   return {
@@ -51,11 +54,14 @@ function createEmptyDb(): LocalDbState {
     workflows: {},
     workflowEntries: {},
     notes: {},
+    deletedAccountIds: {},
   };
 }
 
 let memoryDb: LocalDbState | null = null;
 const topicListeners = new Map<string, Set<() => void>>();
+let serverHydrationPromise: Promise<void> | null = null;
+let serverSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
 function hasLocalStorage(): boolean {
   try {
@@ -65,22 +71,291 @@ function hasLocalStorage(): boolean {
   }
 }
 
+function isBrowserRuntime(): boolean {
+  return typeof window !== 'undefined' && typeof fetch === 'function';
+}
+
+function isTestStubEntry(id: string, entry: Partial<WorkflowEntry>): boolean {
+  if (/WF_E2E_MSG|BOT880_/.test(id)) return true;
+  if (
+    entry.groupName === 'Science Class 10' &&
+    entry.senderName === 'Class Monitor' &&
+    (entry.rawMessage || '').includes('Memorize periodic table groups 1-18')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isLeakedLegacy8801782242874Message(msg: Partial<AccountMessage>): boolean {
+  const id = msg.id || '';
+  if (!id.startsWith('srv_msg_')) return false;
+  if (msg.senderName === 'Afrin Ara' || (msg.senderPhone || '').includes('225838205264028')) {
+    return true;
+  }
+  return false;
+}
+
+function isLeakedLegacy8801782242874Log(log: Partial<AccountLog>): boolean {
+  const id = log.id || '';
+  if (!id.startsWith('srv_log_')) return false;
+  const msg = log.message || '';
+  return (
+    msg.includes('Connected to WhatsApp as Mahmud Nil') ||
+    msg.includes('Initializing WhatsApp connection socket') ||
+    msg.includes('VibeAgent WhatsApp engine initialized') ||
+    msg.includes('PERSONA_INITIALIZED') ||
+    msg.includes('WORKFLOW_SAVED: "Important Info Collector"') ||
+    msg.includes('Afrin Ara') ||
+    msg.includes('225838205264028')
+  );
+}
+
+export function sanitizeDbState(parsed: Partial<LocalDbState>): { db: LocalDbState; mutated: boolean } {
+  let mutated = false;
+  const deletedAccountIds: Record<string, number> = { ...(parsed.deletedAccountIds ?? {}) };
+  const accounts: Record<string, VibeAccount> = {};
+  for (const [accId, acc] of Object.entries(parsed.accounts ?? {})) {
+    if (deletedAccountIds[accId]) {
+      mutated = true;
+      continue;
+    }
+    accounts[accId] = acc;
+  }
+
+  const cleanedMessages: LocalDbState['messages'] = {};
+  for (const [accId, map] of Object.entries(parsed.messages ?? {})) {
+    const acc = accounts[accId];
+    const isLegacySessionOwner = Boolean(acc && phonesMatch(acc.phoneNumber, LEGACY_SHARED_SESSION_PHONE));
+    const nextMap: Record<string, AccountMessage> = {};
+    let removedFromAcc = false;
+    for (const [msgId, msg] of Object.entries(map ?? {})) {
+      if (!isLegacySessionOwner && isLeakedLegacy8801782242874Message({ ...msg, id: msgId })) {
+        mutated = true;
+        removedFromAcc = true;
+        continue;
+      }
+      nextMap[msgId] = msg;
+    }
+    cleanedMessages[accId] = nextMap;
+
+    if (removedFromAcc && acc) {
+      const remaining = Object.values(nextMap);
+      acc.queriesCount = remaining.length;
+      acc.receivedCount = remaining.filter((m) => m.direction === 'received').length;
+      acc.sentCount = remaining.filter((m) => m.direction === 'sent').length;
+      acc.heldCount = remaining.filter((m) => m.direction === 'held' && m.status === 'held').length;
+    }
+  }
+
+  const cleanedEntries: LocalDbState['workflowEntries'] = {};
+  for (const [accId, map] of Object.entries(parsed.workflowEntries ?? {})) {
+    const nextMap: Record<string, WorkflowEntry & { ownerId?: string }> = {};
+    for (const [entryId, entry] of Object.entries(map ?? {})) {
+      if (isTestStubEntry(entryId, entry)) {
+        mutated = true;
+        continue;
+      }
+      nextMap[entryId] = entry;
+    }
+    cleanedEntries[accId] = nextMap;
+  }
+
+  const cleanedLogs: LocalDbState['logs'] = {};
+  for (const [accId, map] of Object.entries(parsed.logs ?? {})) {
+    const acc = accounts[accId];
+    const isLegacySessionOwner = Boolean(acc && phonesMatch(acc.phoneNumber, LEGACY_SHARED_SESSION_PHONE));
+    const nextMap: Record<string, AccountLog> = {};
+    for (const [logId, log] of Object.entries(map ?? {})) {
+      if (
+        /Science Homework Watcher|Science Class 10|HSC Science 2026|Claude Desktop Test Client/.test(
+          log?.message || ''
+        )
+      ) {
+        mutated = true;
+        continue;
+      }
+      if (!isLegacySessionOwner && isLeakedLegacy8801782242874Log({ ...log, id: logId })) {
+        mutated = true;
+        continue;
+      }
+      nextMap[logId] = log;
+    }
+    cleanedLogs[accId] = nextMap;
+  }
+
+  return {
+    db: {
+      users: parsed.users ?? {},
+      accounts,
+      messages: cleanedMessages,
+      logs: cleanedLogs,
+      contactRules: parsed.contactRules ?? {},
+      workflows: parsed.workflows ?? {},
+      workflowEntries: cleanedEntries,
+      notes: parsed.notes ?? {},
+      deletedAccountIds,
+    },
+    mutated,
+  };
+}
+
+function mergeRecordByUpdatedAt<T extends { updatedAt?: unknown; createdAt?: unknown }>(
+  base: Record<string, T>,
+  incoming: Record<string, T>
+): Record<string, T> {
+  const merged: Record<string, T> = { ...base };
+  for (const [id, item] of Object.entries(incoming)) {
+    const existing = merged[id];
+    if (!existing) {
+      merged[id] = item;
+      continue;
+    }
+    const existingTs = Math.max(timestampToMillis(existing.updatedAt), timestampToMillis(existing.createdAt));
+    const incomingTs = Math.max(timestampToMillis(item.updatedAt), timestampToMillis(item.createdAt));
+    if (incomingTs > existingTs) {
+      merged[id] = item;
+    }
+  }
+  return merged;
+}
+
+function mergeNestedByAccount<T extends { updatedAt?: unknown; createdAt?: unknown; capturedAt?: number }>(
+  base: Record<string, Record<string, T>>,
+  incoming: Record<string, Record<string, T>>,
+  deletedAccounts: Record<string, number>
+): Record<string, Record<string, T>> {
+  const accIds = new Set([...Object.keys(base), ...Object.keys(incoming)]);
+  const out: Record<string, Record<string, T>> = {};
+  for (const accId of accIds) {
+    if (deletedAccounts[accId]) continue;
+    const baseMap = base[accId] ?? {};
+    const incMap = incoming[accId] ?? {};
+    const mergedMap: Record<string, T> = { ...baseMap };
+    for (const [recId, item] of Object.entries(incMap)) {
+      const existing = mergedMap[recId];
+      if (!existing) {
+        mergedMap[recId] = item;
+        continue;
+      }
+      const existingTs = Math.max(
+        timestampToMillis(existing.updatedAt),
+        timestampToMillis(existing.createdAt),
+        Number(existing.capturedAt || 0)
+      );
+      const incomingTs = Math.max(
+        timestampToMillis(item.updatedAt),
+        timestampToMillis(item.createdAt),
+        Number(item.capturedAt || 0)
+      );
+      if (incomingTs > existingTs) {
+        mergedMap[recId] = item;
+      }
+    }
+    out[accId] = mergedMap;
+  }
+  return out;
+}
+
+function mergeDbStates(serverDb: LocalDbState, localDb: LocalDbState): LocalDbState {
+  const deletedAccountIds: Record<string, number> = {
+    ...(serverDb.deletedAccountIds ?? {}),
+    ...(localDb.deletedAccountIds ?? {}),
+  };
+  const mergedAccountsRaw = mergeRecordByUpdatedAt(serverDb.accounts, localDb.accounts);
+  const accounts: Record<string, VibeAccount> = {};
+  for (const [id, acc] of Object.entries(mergedAccountsRaw)) {
+    if (!deletedAccountIds[id]) accounts[id] = acc;
+  }
+
+  return sanitizeDbState({
+    users: mergeRecordByUpdatedAt(serverDb.users, localDb.users),
+    accounts,
+    messages: mergeNestedByAccount(serverDb.messages, localDb.messages, deletedAccountIds),
+    logs: mergeNestedByAccount(serverDb.logs, localDb.logs, deletedAccountIds),
+    contactRules: mergeNestedByAccount(serverDb.contactRules, localDb.contactRules, deletedAccountIds),
+    workflows: mergeNestedByAccount(serverDb.workflows, localDb.workflows, deletedAccountIds),
+    workflowEntries: mergeNestedByAccount(serverDb.workflowEntries, localDb.workflowEntries, deletedAccountIds),
+    notes: mergeNestedByAccount(serverDb.notes, localDb.notes, deletedAccountIds),
+    deletedAccountIds,
+  }).db;
+}
+
+async function persistDbToServer(db: LocalDbState): Promise<void> {
+  if (!isBrowserRuntime()) return;
+  try {
+    await fetch('/api/workspace/db', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ db }),
+      keepalive: true,
+    });
+  } catch {
+    // Ignore transient network errors; localStorage retains the state
+  }
+}
+
+function scheduleServerPersist(db: LocalDbState): void {
+  if (!isBrowserRuntime()) return;
+  if (serverSaveTimer) clearTimeout(serverSaveTimer);
+  serverSaveTimer = setTimeout(() => {
+    serverSaveTimer = null;
+    void persistDbToServer(db);
+  }, 120);
+}
+
+function ensureServerHydrated(): void {
+  if (!isBrowserRuntime() || serverHydrationPromise) return;
+  serverHydrationPromise = (async () => {
+    try {
+      const resp = await fetch('/api/workspace/db');
+      if (!resp.ok) return;
+      const payload = (await resp.json()) as { exists?: boolean; db?: Partial<LocalDbState> | null };
+      const localCurrent = readDb();
+
+      if (payload?.exists && payload.db) {
+        const sanitizedServer = sanitizeDbState(payload.db).db;
+        const merged = mergeDbStates(sanitizedServer, localCurrent);
+        memoryDb = merged;
+        if (hasLocalStorage()) {
+          try {
+            window.localStorage.setItem(LOCAL_DB_STORAGE_KEY, JSON.stringify(merged));
+          } catch {
+            // Ignore quota errors
+          }
+        }
+        notifyAllTopics();
+        // Push merged diff back if local had newer or extra items
+        if (JSON.stringify(merged) !== JSON.stringify(sanitizedServer)) {
+          void persistDbToServer(merged);
+        }
+      } else if (
+        Object.keys(localCurrent.accounts).length > 0 ||
+        Object.keys(localCurrent.users).length > 0
+      ) {
+        await persistDbToServer(localCurrent);
+      }
+    } catch {
+      // Offline / static hosting fallback uses localStorage cleanly
+    }
+  })();
+}
+
 function readDb(): LocalDbState {
+  ensureServerHydrated();
+  if (memoryDb) {
+    return memoryDb;
+  }
   if (hasLocalStorage()) {
     try {
       const raw = window.localStorage.getItem(LOCAL_DB_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<LocalDbState>;
-        memoryDb = {
-          users: parsed.users ?? {},
-          accounts: parsed.accounts ?? {},
-          messages: parsed.messages ?? {},
-          logs: parsed.logs ?? {},
-          contactRules: parsed.contactRules ?? {},
-          workflows: parsed.workflows ?? {},
-          workflowEntries: parsed.workflowEntries ?? {},
-          notes: parsed.notes ?? {},
-        };
+        const { db, mutated } = sanitizeDbState(parsed);
+        memoryDb = db;
+        if (mutated) {
+          writeDb(db);
+        }
         return memoryDb;
       }
     } catch {
@@ -93,7 +368,7 @@ function readDb(): LocalDbState {
   return memoryDb;
 }
 
-function writeDb(db: LocalDbState): void {
+function writeDb(db: LocalDbState, immediateServerSync = false): void {
   memoryDb = db;
   if (hasLocalStorage()) {
     try {
@@ -101,6 +376,15 @@ function writeDb(db: LocalDbState): void {
     } catch {
       // Ignore quota errors in restricted environments
     }
+  }
+  if (immediateServerSync) {
+    if (serverSaveTimer) {
+      clearTimeout(serverSaveTimer);
+      serverSaveTimer = null;
+    }
+    void persistDbToServer(db);
+  } else {
+    scheduleServerPersist(db);
   }
 }
 
@@ -278,7 +562,7 @@ export async function createVibeAccount(
     },
   };
 
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic('accounts');
   notifyTopic(`account:${accountId}:logs`);
   return payload;
@@ -345,7 +629,7 @@ export async function updateVibeAccount(
   if (patch.whatsappStatus !== undefined) updated.whatsappStatus = patch.whatsappStatus;
 
   db.accounts[accountId] = updated;
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic('accounts');
 
   if (logSummary) {
@@ -361,6 +645,10 @@ export async function updateVibeAccount(
 
 export async function deleteVibeAccount(accountId: string): Promise<void> {
   const db = readDb();
+  db.deletedAccountIds = {
+    ...(db.deletedAccountIds ?? {}),
+    [accountId]: Date.now(),
+  };
   delete db.accounts[accountId];
   delete db.messages[accountId];
   delete db.logs[accountId];
@@ -368,7 +656,7 @@ export async function deleteVibeAccount(accountId: string): Promise<void> {
   delete db.workflows[accountId];
   delete db.workflowEntries[accountId];
   delete db.notes[accountId];
-  writeDb(db);
+  writeDb(db, true);
 
   notifyTopic('accounts');
   notifyTopic(`account:${accountId}:messages`);
@@ -466,7 +754,7 @@ export async function addAccountMessage(
   };
   db.logs[accountId] = trimMapByTimestamp(nextLogs, 200, (l) => timestampToMillis(l.createdAt));
 
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic('accounts');
   notifyTopic(`account:${accountId}:messages`);
   notifyTopic(`account:${accountId}:logs`);
@@ -579,7 +867,7 @@ export async function resolveHeldMessage(
   }
 
   db.messages[accountId] = msgMap;
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic('accounts');
   notifyTopic(`account:${accountId}:messages`);
   notifyTopic(`account:${accountId}:logs`);
@@ -686,7 +974,7 @@ export async function saveContactRule(
     },
   };
 
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic(`account:${accountId}:rules`);
 
   await addAccountLog(
@@ -708,7 +996,7 @@ export async function deleteContactRule(
   if (db.contactRules[accountId]) {
     delete db.contactRules[accountId][ruleId];
   }
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic(`account:${accountId}:rules`);
   await addAccountLog(accountId, ownerId, 'info', 'permissions', `Removed contact rule for ${contactName}.`);
 }
@@ -889,7 +1177,7 @@ export async function saveAccountWorkflow(
     },
   };
 
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic(`account:${accountId}:workflows`);
 }
 
@@ -902,7 +1190,7 @@ export async function deleteAccountWorkflow(
   if (db.workflows[accountId]) {
     delete db.workflows[accountId][docId];
   }
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic(`account:${accountId}:workflows`);
 }
 
@@ -983,7 +1271,7 @@ export async function updateWorkflowEntryStatusFirestore(
   const existing = db.workflowEntries[accountId]?.[docId];
   if (!existing) return;
   existing.status = status;
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic(`account:${accountId}:entries`);
 }
 
@@ -996,7 +1284,7 @@ export async function deleteWorkflowEntryFirestore(
   if (db.workflowEntries[accountId]) {
     delete db.workflowEntries[accountId][docId];
   }
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic(`account:${accountId}:entries`);
 }
 
@@ -1060,7 +1348,7 @@ export async function saveAccountNote(
     },
   };
 
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic(`account:${accountId}:notes`);
   return cleanId;
 }
@@ -1116,7 +1404,7 @@ export async function deleteAccountNote(
   if (db.notes[accountId]) {
     delete db.notes[accountId][docId];
   }
-  writeDb(db);
+  writeDb(db, true);
   notifyTopic(`account:${accountId}:notes`);
 }
 

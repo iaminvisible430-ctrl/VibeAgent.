@@ -178,6 +178,8 @@ export interface WorkflowTargetChat {
 
 export interface CustomWorkflow {
   id: string;
+  accountId?: string;
+  accountPhone?: string;
   name: string;
   description: string;
   enabled: boolean;
@@ -199,6 +201,7 @@ export interface AccountNote {
   id: string;
   ownerId: string;
   accountId: string;
+  accountPhone?: string;
   title: string;
   content: string;
   source: 'whatsapp' | 'website';
@@ -210,6 +213,8 @@ export interface AccountNote {
 
 export interface WorkflowEntry {
   id: string;
+  accountId?: string;
+  accountPhone?: string;
   workflowId: string;
   workflowName: string;
   pattern: WorkflowPattern;
@@ -236,9 +241,26 @@ export interface WorkflowEntry {
 export const HOMEWORK_BOT_PHONE = '+8801938463001';
 export const HOMEWORK_BOT_DIGITS = '8801938463001';
 
+export function normalizePhoneDigits(val?: string | null): string {
+  if (!val) return '';
+  const noDomain = val.split('@')[0].split(':')[0];
+  return noDomain.replace(/\D/g, '');
+}
+
+export function phonesMatch(a?: string | null, b?: string | null): boolean {
+  const da = normalizePhoneDigits(a);
+  const db = normalizePhoneDigits(b);
+  if (!da || !db) return false;
+  if (da === db) return true;
+  if (da.length >= 10 && db.length >= 10) {
+    return da.endsWith(db.slice(-10)) && db.endsWith(da.slice(-10));
+  }
+  return false;
+}
+
 export function isHomeworkBot880Account(account?: { phoneNumber?: string } | null): boolean {
   if (!account?.phoneNumber) return false;
-  return account.phoneNumber.replace(/\D/g, '').includes(HOMEWORK_BOT_DIGITS);
+  return normalizePhoneDigits(account.phoneNumber).includes(HOMEWORK_BOT_DIGITS);
 }
 
 export const CLIENT_DEFAULT_880_WORKFLOWS: CustomWorkflow[] = [

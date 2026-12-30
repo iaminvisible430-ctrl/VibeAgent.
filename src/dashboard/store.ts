@@ -14,8 +14,27 @@ import {
   type WorkflowEntryStatus,
 } from '../workflows/engine.js';
 
+export function normalizeStorePhoneDigits(val?: string | null): string {
+  if (!val) return '';
+  const noDomain = val.split('@')[0].split(':')[0];
+  return noDomain.replace(/\D/g, '');
+}
+
+export function storePhonesMatch(a?: string | null, b?: string | null): boolean {
+  const da = normalizeStorePhoneDigits(a);
+  const db = normalizeStorePhoneDigits(b);
+  if (!da || !db) return false;
+  if (da === db) return true;
+  if (da.length >= 10 && db.length >= 10) {
+    return da.endsWith(db.slice(-10)) && db.endsWith(da.slice(-10));
+  }
+  return false;
+}
+
 export interface LogEntry {
   id: string;
+  accountId?: string;
+  accountPhone?: string;
   timestamp: number;
   level: 'info' | 'warn' | 'error' | 'security';
   category: 'whatsapp' | 'ai' | 'security' | 'persona' | 'system';
@@ -25,6 +44,8 @@ export interface LogEntry {
 
 export interface ReviewItem {
   id: string;
+  accountId?: string;
+  accountPhone?: string;
   messageId?: string;
   contactJid: string;
   contactPhone: string;
@@ -38,6 +59,8 @@ export interface ReviewItem {
 
 export interface ActivityMessage {
   id: string;
+  accountId?: string;
+  accountPhone?: string;
   direction: 'received' | 'sent' | 'held';
   holdCategory?: 'emergency' | 'financial' | 'item_request' | 'sensitive';
   senderName: string;
@@ -212,14 +235,39 @@ export class AgentStateStore {
           this.autoResumeAt = null;
         }
       }
+      const sessionPhone = this.readSavedSessionPhoneDigits();
+
       if (Array.isArray(parsed.logs)) {
-        this.logs = parsed.logs.slice(0, this.appConfig.storage.max_log_entries);
+        this.logs = parsed.logs
+          .filter(
+            (l) =>
+              !/WF_E2E_MSG|Science Homework Watcher|Science Class 10|HSC Science 2026|Claude Desktop Test Client/.test(
+                l?.message || ''
+              )
+          )
+          .slice(0, this.appConfig.storage.max_log_entries)
+          .map((l) => {
+            if (l.accountPhone || l.accountId) return l;
+            if (sessionPhone) {
+              return { ...l, accountPhone: sessionPhone };
+            }
+            return l;
+          });
       }
       if (Array.isArray(parsed.reviewQueue)) {
         this.reviewQueue = parsed.reviewQueue.slice(0, MAX_REVIEW_ITEMS);
       }
       if (Array.isArray(parsed.activityMessages)) {
-        this.activityMessages = parsed.activityMessages.slice(0, MAX_ACTIVITY_MESSAGES);
+        this.activityMessages = parsed.activityMessages
+          .filter((m) => !/WF_E2E_MSG|BOT880_|PAUSE_TEST_|MCP_SYNTH_/.test(m?.id || ''))
+          .slice(0, MAX_ACTIVITY_MESSAGES)
+          .map((m) => {
+            if (m.accountPhone || m.accountId) return m;
+            if (sessionPhone) {
+              return { ...m, accountPhone: sessionPhone };
+            }
+            return m;
+          });
       }
       if (Array.isArray(parsed.contacts)) {
         for (const c of parsed.contacts) {
@@ -234,10 +282,18 @@ export class AgentStateStore {
       const preset880Ids = new Set(DEFAULT_8801938463001_WORKFLOWS.map((p) => p.id));
       if (Array.isArray(parsed.workflows)) {
         // Never expose +8801938463001 homework presets on boot until an account with that number activates them
-        this.workflows = parsed.workflows.filter((w) => !preset880Ids.has(w.id));
+        this.workflows = parsed.workflows
+          .filter((w) => !preset880Ids.has(w.id))
+          .map((w) => (w.accountPhone || w.accountId || !sessionPhone ? w : { ...w, accountPhone: sessionPhone }));
       }
       if (Array.isArray(parsed.workflowEntries)) {
-        this.workflowEntries = parsed.workflowEntries.slice(0, MAX_WORKFLOW_ENTRIES);
+        this.workflowEntries = parsed.workflowEntries
+          .filter(
+            (e) =>
+              !/WF_E2E_MSG|BOT880_/.test(e?.id || '') &&
+              !(e?.groupName === 'Science Class 10' && e?.senderName === 'Class Monitor')
+          )
+          .slice(0, MAX_WORKFLOW_ENTRIES);
       }
       if (Array.isArray(parsed.savedNotes)) {
         this.savedNotes = parsed.savedNotes.slice(0, MAX_SAVED_NOTES);
@@ -499,6 +555,37 @@ export class AgentStateStore {
     };
   }
 
+  private readSavedSessionPhoneDigits(): string {
+    try {
+      const credsPath = path.resolve(process.cwd(), this.appConfig.whatsapp.session_dir, 'creds.json');
+      if (fs.existsSync(credsPath)) {
+        const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8')) as { me?: { id?: string } };
+        const digits = normalizeStorePhoneDigits(creds?.me?.id);
+        if (digits) return digits;
+      }
+    } catch {
+      // Ignore creds read failure
+    }
+    return '';
+  }
+
+  private getAttribution(mode: 'whatsapp' | 'workspace'): { accountId?: string; accountPhone?: string } {
+    const connectedDigits = normalizeStorePhoneDigits(this.client.connectedUser?.id);
+    const activeDigits = normalizeStorePhoneDigits(this.activeAccountContext?.phoneNumber);
+    if (mode === 'whatsapp') {
+      const accountPhone = connectedDigits || activeDigits || undefined;
+      const accountId =
+        this.activeAccountContext?.accountId &&
+        (!connectedDigits || !activeDigits || storePhonesMatch(connectedDigits, activeDigits))
+          ? this.activeAccountContext.accountId
+          : undefined;
+      return { accountId, accountPhone };
+    }
+    const accountPhone = activeDigits || connectedDigits || undefined;
+    const accountId = this.activeAccountContext?.accountId || undefined;
+    return { accountId, accountPhone };
+  }
+
   public upsertWorkflow(
     input: Omit<CustomWorkflow, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }
   ): CustomWorkflow {
@@ -507,18 +594,21 @@ export class AgentStateStore {
       ? input.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)
       : `wf_${now}_${Math.random().toString(36).slice(2, 6)}`;
     const existingIdx = this.workflows.findIndex((w) => w.id === safeId);
+    const attr = this.getAttribution('workspace');
     const workflow: CustomWorkflow = {
       ...input,
       id: safeId,
+      accountId: input.accountId ?? (existingIdx >= 0 ? this.workflows[existingIdx].accountId : attr.accountId),
+      accountPhone: input.accountPhone ?? (existingIdx >= 0 ? this.workflows[existingIdx].accountPhone : attr.accountPhone),
       name: (input.name || 'Untitled Workflow').trim().slice(0, 80),
       description: (input.description || '').trim().slice(0, 240),
       triggerTags: (input.triggerTags || [])
         .map((t) => t.trim())
-        .filter(Boolean)
+        .filter((t) => t.length >= 2 && t !== '#')
         .slice(0, 20),
       queryTags: (input.queryTags || [])
         .map((t) => t.trim())
-        .filter(Boolean)
+        .filter((t) => t.length >= 2 && t !== '#')
         .slice(0, 15),
       selectedChats: (input.selectedChats || []).slice(0, 50),
       instructionPrompt: (input.instructionPrompt || '').trim().slice(0, 2000),
@@ -635,6 +725,8 @@ export class AgentStateStore {
 
   public upsertNote(input: {
     id?: string;
+    accountId?: string;
+    accountPhone?: string;
     title: string;
     content: string;
     source?: 'whatsapp' | 'website';
@@ -649,9 +741,12 @@ export class AgentStateStore {
       .slice(0, 120);
     const existingIdx = this.savedNotes.findIndex((n) => n.id === safeId);
     const existing = existingIdx >= 0 ? this.savedNotes[existingIdx] : undefined;
+    const attr = this.getAttribution(input.source === 'whatsapp' ? 'whatsapp' : 'workspace');
 
     const note: SavedNoteItem = {
       id: safeId,
+      accountId: input.accountId ?? existing?.accountId ?? attr.accountId,
+      accountPhone: input.accountPhone ?? existing?.accountPhone ?? attr.accountPhone,
       title: (input.title.trim() || 'Saved Note').slice(0, 120),
       content: (input.content.trim() || input.title.trim() || 'Saved note').slice(0, 2000),
       source: existing?.source || input.source || 'website',
@@ -691,9 +786,12 @@ export class AgentStateStore {
     )
       .replace(/[^a-zA-Z0-9_-]/g, '_')
       .slice(0, 120);
+    const attr = this.getAttribution('whatsapp');
     const fullEntry: WorkflowEntry = {
       ...entry,
       id: safeId,
+      accountId: entry.accountId ?? attr.accountId,
+      accountPhone: entry.accountPhone ?? attr.accountPhone,
     };
     const existingIdx = this.workflowEntries.findIndex((e) => e.id === safeId);
     if (existingIdx >= 0) {
@@ -736,8 +834,11 @@ export class AgentStateStore {
     message: string,
     meta?: any
   ): LogEntry {
+    const attr = this.getAttribution(category === 'whatsapp' || category === 'ai' ? 'whatsapp' : 'workspace');
     const entry: LogEntry = {
       id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      accountId: attr.accountId,
+      accountPhone: attr.accountPhone,
       timestamp: Date.now(),
       category,
       level,
@@ -761,9 +862,12 @@ export class AgentStateStore {
     const safeId = entry.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
     const existingIdx = this.activityMessages.findIndex((m) => m.id === safeId);
     const now = Date.now();
+    const attr = this.getAttribution('whatsapp');
     const record: ActivityMessage = {
       ...entry,
       id: safeId,
+      accountId: entry.accountId ?? (existingIdx >= 0 ? this.activityMessages[existingIdx].accountId : attr.accountId),
+      accountPhone: entry.accountPhone ?? (existingIdx >= 0 ? this.activityMessages[existingIdx].accountPhone : attr.accountPhone),
       senderName: (entry.senderName || 'Unknown Contact').slice(0, 80),
       senderPhone: (entry.senderPhone || '').slice(0, 32),
       groupName: (entry.groupName || '').slice(0, 80),

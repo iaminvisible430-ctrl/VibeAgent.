@@ -128,6 +128,7 @@ describe('WhatsApp AI Persona Integration Suite', () => {
     const { agentStore } = await import('../src/dashboard/store.js');
     const jid = 'test_hold_contact_999@s.whatsapp.net';
     const holdId = `test_hold_${Date.now()}`;
+    const prevLogs = [...agentStore.logs];
 
     agentStore.recordActivityMessage({
       id: holdId,
@@ -167,8 +168,9 @@ describe('WhatsApp AI Persona Integration Suite', () => {
     const idx = agentStore.activityMessages.findIndex((m) => m.id === holdId);
     if (idx >= 0) {
       agentStore.activityMessages.splice(idx, 1);
-      agentStore.persistNow();
     }
+    agentStore.logs = prevLogs;
+    agentStore.persistNow();
   });
 
   test('pausing automation with scheduled turn-on holds incoming messages without replying and resumes cleanly', async () => {
@@ -179,6 +181,7 @@ describe('WhatsApp AI Persona Integration Suite', () => {
     const prevStop = agentStore.isEmergencyStop;
     const prevReceiveOnly = agentStore.isReceiveOnlyMode;
     const prevResumeAt = agentStore.autoResumeAt;
+    const prevLogs = [...agentStore.logs];
 
     const testMsgId = `PAUSE_TEST_${Date.now()}`;
     const jid = 'test_pause_999@s.whatsapp.net';
@@ -217,12 +220,14 @@ describe('WhatsApp AI Persona Integration Suite', () => {
       );
       agentStore.contacts.delete(jid);
       agentStore.conversationHistory.delete(jid);
+      agentStore.logs = prevLogs;
       agentStore.setAutomationState({
         enabled: prevEnabled,
         emergencyStop: prevStop,
         receiveOnly: prevReceiveOnly,
         autoResumeAt: prevResumeAt,
       });
+      agentStore.persistNow();
     }
   });
 });

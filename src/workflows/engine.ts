@@ -16,6 +16,8 @@ export interface WorkflowTargetChat {
 
 export interface CustomWorkflow {
   id: string;
+  accountId?: string;
+  accountPhone?: string;
   name: string;
   description: string;
   enabled: boolean;
@@ -35,6 +37,8 @@ export interface CustomWorkflow {
 
 export interface SavedNoteItem {
   id: string;
+  accountId?: string;
+  accountPhone?: string;
   title: string;
   content: string;
   source: 'whatsapp' | 'website';
@@ -46,6 +50,8 @@ export interface SavedNoteItem {
 
 export interface WorkflowEntry {
   id: string;
+  accountId?: string;
+  accountPhone?: string;
   workflowId: string;
   workflowName: string;
   pattern: WorkflowPattern;
@@ -148,7 +154,7 @@ function normalizeTagMatch(text: string, tags: string[]): string | null {
   if (!text) return null;
   for (const rawTag of tags) {
     const tag = rawTag.trim();
-    if (!tag) continue;
+    if (tag.length < 2 || tag === '#') continue;
     const escaped = escapeRegExp(tag);
     // Match tag whether preceded by start/whitespace/punctuation and followed by whitespace/punctuation/end
     const regex = new RegExp(`(?:^|[\\s(\\[{"'])${escaped}(?=$|[\\s.,:;!?\\])}"'\\-])`, 'i');
@@ -275,13 +281,9 @@ export function findWorkflowQueryMatches(
 
   for (const wf of workflows) {
     if (!wf.enabled) continue;
-    const qTags = wf.queryTags && wf.queryTags.length > 0 ? wf.queryTags : [];
+    const qTags = (wf.queryTags || []).map((t) => t.trim()).filter((t) => t.length >= 2 && t !== '#');
     if (qTags.length === 0) continue;
-    if (
-      wf.targetMode === 'selected_chats' &&
-      wf.selectedChats.length > 0 &&
-      !chatMatchesTarget(wf, norm, resolvedGroupName)
-    ) {
+    if (!chatMatchesTarget(wf, norm, resolvedGroupName)) {
       continue;
     }
     const matched = normalizeTagMatch(text, qTags);

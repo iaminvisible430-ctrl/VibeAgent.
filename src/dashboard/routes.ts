@@ -1292,7 +1292,18 @@ dashboardRouter.post('/automation/receive-only', (req: Request, res: Response) =
 
 dashboardRouter.post('/automation/homework-bot-880', (req: Request, res: Response) => {
   const active = Boolean(req.body?.active);
-  const state = agentStore.syncHomeworkBot880AccountState(active);
+  const rawAcc = req.body?.account;
+  const accountCtx =
+    rawAcc && typeof rawAcc === 'object'
+      ? {
+          accountId: typeof rawAcc.accountId === 'string' ? rawAcc.accountId.trim().slice(0, 120) : undefined,
+          accountName: typeof rawAcc.accountName === 'string' ? rawAcc.accountName.trim().slice(0, 120) : undefined,
+          ownerDisplayName:
+            typeof rawAcc.ownerDisplayName === 'string' ? rawAcc.ownerDisplayName.trim().slice(0, 120) : undefined,
+          phoneNumber: typeof rawAcc.phoneNumber === 'string' ? rawAcc.phoneNumber.trim().slice(0, 40) : undefined,
+        }
+      : null;
+  const state = agentStore.syncHomeworkBot880AccountState(active, accountCtx);
   res.json({ success: true, ...state });
 });
 
@@ -1877,6 +1888,8 @@ dashboardRouter.post('/workflows', (req: Request, res: Response) => {
 
   const wf = agentStore.upsertWorkflow({
     id: typeof body.id === 'string' ? body.id : undefined,
+    accountId: typeof body.accountId === 'string' ? body.accountId.trim().slice(0, 120) : undefined,
+    accountPhone: typeof body.accountPhone === 'string' ? body.accountPhone.trim().slice(0, 40) : undefined,
     name: body.name,
     description: typeof body.description === 'string' ? body.description : '',
     enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
@@ -2027,6 +2040,8 @@ dashboardRouter.post('/workflows/:id/test', async (req: Request, res: Response) 
   });
 
   const savedEntry = agentStore.recordWorkflowEntry({
+    accountId: wf.accountId,
+    accountPhone: wf.accountPhone,
     workflowId: wf.id,
     workflowName: wf.name,
     pattern: wf.pattern,
@@ -2039,6 +2054,8 @@ dashboardRouter.post('/workflows/:id/test', async (req: Request, res: Response) 
   if (wf.id === 'wf_notes_8801938463001' || wf.pattern === 'save_info') {
     agentStore.upsertNote({
       id: `note_${savedEntry.id}`,
+      accountId: wf.accountId,
+      accountPhone: wf.accountPhone,
       title: savedEntry.subject || 'WhatsApp Note',
       content: savedEntry.fullSummary || savedEntry.rawMessage,
       source: 'whatsapp',
@@ -2061,7 +2078,7 @@ dashboardRouter.get('/notes', (req: Request, res: Response) => {
 });
 
 dashboardRouter.post('/notes', (req: Request, res: Response) => {
-  const { id, title, content, source, sourceName, pinned } = req.body ?? {};
+  const { id, accountId, accountPhone, title, content, source, sourceName, pinned } = req.body ?? {};
   if (
     (!title || typeof title !== 'string' || !title.trim()) &&
     (!content || typeof content !== 'string' || !content.trim())
@@ -2072,6 +2089,8 @@ dashboardRouter.post('/notes', (req: Request, res: Response) => {
 
   const note = agentStore.upsertNote({
     id: typeof id === 'string' ? id : undefined,
+    accountId: typeof accountId === 'string' ? accountId.trim().slice(0, 120) : undefined,
+    accountPhone: typeof accountPhone === 'string' ? accountPhone.trim().slice(0, 40) : undefined,
     title: typeof title === 'string' && title.trim() ? title : String(content).slice(0, 60),
     content: typeof content === 'string' && content.trim() ? content : String(title),
     source: source === 'whatsapp' ? 'whatsapp' : 'website',
@@ -2112,6 +2131,73 @@ dashboardRouter.delete('/notes/:id', (req: Request, res: Response) => {
   agentStore.log('persona', 'info', `NOTE_DELETED: Removed note ${id}.`);
   res.json({ success: true, notes: agentStore.savedNotes });
 });
+
+// 17. Workspace Accounts & Per-Account Ledger Disk Persistence
+function getWorkspaceDbPath(): string {
+  const custom = process.env.WORKSPACE_DB_FILE;
+  return custom
+    ? path.resolve(process.cwd(), custom)
+    : path.resolve(process.cwd(), 'data', 'workspace_db.json');
+}
+
+function readWorkspaceDbFromDisk(): Record<string, unknown> | null {
+  try {
+    const filePath = getWorkspaceDbPath();
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw.trim()) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+dashboardRouter.get('/workspace/db', (_req: Request, res: Response) => {
+  const db = readWorkspaceDbFromDisk();
+  res.json({ exists: Boolean(db), db });
+});
+
+dashboardRouter.put('/workspace/db', (req: Request, res: Response) => {
+  const body = req.body ?? {};
+  const payload = body.db && typeof body.db === 'object' ? body.db : body;
+  if (!payload || typeof payload !== 'object' || typeof payload.accounts !== 'object') {
+    res.status(400).json({ error: 'Valid workspace database object is required.' });
+    return;
+  }
+
+  const sanitized = {
+    users: payload.users && typeof payload.users === 'object' ? payload.users : {},
+    accounts: payload.accounts && typeof payload.accounts === 'object' ? payload.accounts : {},
+    messages: payload.messages && typeof payload.messages === 'object' ? payload.messages : {},
+    logs: payload.logs && typeof payload.logs === 'object' ? payload.logs : {},
+    contactRules: payload.contactRules && typeof payload.contactRules === 'object' ? payload.contactRules : {},
+    workflows: payload.workflows && typeof payload.workflows === 'object' ? payload.workflows : {},
+    workflowEntries:
+      payload.workflowEntries && typeof payload.workflowEntries === 'object' ? payload.workflowEntries : {},
+    notes: payload.notes && typeof payload.notes === 'object' ? payload.notes : {},
+    deletedAccountIds:
+      payload.deletedAccountIds && typeof payload.deletedAccountIds === 'object'
+        ? payload.deletedAccountIds
+        : {},
+    savedAt: Date.now(),
+  };
+
+  try {
+    const filePath = getWorkspaceDbPath();
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(sanitized, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+    res.json({ success: true, savedAt: sanitized.savedAt });
+  } catch (err: any) {
+    res.status(500).json({ error: redactText(err?.message || 'Failed to save workspace database.') });
+  }
+});
+
 
 
 
