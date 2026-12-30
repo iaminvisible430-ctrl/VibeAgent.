@@ -32,6 +32,34 @@ async function startServer() {
   // Public OAuth 2.0 PKCE + Streamable HTTP MCP endpoints (authenticated via PKCE Bearer token)
   app.use(mcpPublicRouter);
 
+  // Allow requests from configured external frontend domains (e.g. Vercel deployment)
+  const allowedOrigins = new Set(
+    [
+      'https://vibe-agent-bot.vercel.app',
+      ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
+      process.env.APP_URL || '',
+    ]
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+
+  app.use('/api', (req, res, next) => {
+    const reqOrigin = typeof req.headers.origin === 'string'
+      ? req.headers.origin.trim().replace(/\/+$/, '')
+      : '';
+    if (reqOrigin && allowedOrigins.has(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Dashboard-Secret');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   // Mount API endpoints
   app.use('/api', authMiddleware, dashboardRouter);
 

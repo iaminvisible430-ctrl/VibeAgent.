@@ -1288,7 +1288,7 @@ export default function App() {
     );
   }
 
-  // Google Sign-In Gate when entering Console unauthenticated
+  // Workspace Gate when entering Console unauthenticated
   if (!user) {
     return <AuthGate onBack={() => setView('landing')} />;
   }
@@ -1962,7 +1962,7 @@ export default function App() {
                 </span>
               </button>
 
-              {/* Google User Avatar Chip */}
+              {/* Workspace User Avatar Chip */}
               <div className="flex items-center gap-2.5 pl-2 border-l border-emerald-950/10 dark:border-emerald-900/50">
                 {user.photoURL ? (
                   <img

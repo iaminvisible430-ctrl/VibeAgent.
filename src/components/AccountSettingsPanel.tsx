@@ -192,7 +192,7 @@ export function AccountSettingsPanel({
 
         <div className="pt-4 border-t border-emerald-950/10 dark:border-emerald-900/40 flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs text-zinc-500 dark:text-zinc-400">
-            Delete this account dashboard permanently from your Google workspace.
+            Delete this account dashboard permanently from your workspace.
           </div>
           {!confirmDelete ? (
             <button

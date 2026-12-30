@@ -210,7 +210,6 @@ export function McpServerPanel({ activeAccount }: { activeAccount: VibeAccount }
     setPkceError(null);
     try {
       const { verifier, challenge } = await generatePkcePair();
-      const idToken = await user.getIdToken();
       const redirectUri = `${window.location.origin}/oauth/callback`;
 
       // Step 1: Authorize & receive single-use PKCE authorization code
@@ -218,9 +217,11 @@ export function McpServerPanel({ activeAccount }: { activeAccount: VibeAccount }
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
+          ownerUid: user.uid,
+          ownerEmail: user.email,
+          ownerName: user.displayName,
           clientId: 'vibeagent-mcp-playground',
           redirectUri,
           codeChallenge: challenge,

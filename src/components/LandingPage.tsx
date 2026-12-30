@@ -1237,7 +1237,7 @@ export function LandingPage({
                               One dashboard across all devices.
                             </h3>
                             <p className="text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
-                              Sign in with Google to create unlimited VibeAgent accounts, pair real
+                              Open the VibeAgent workspace to create unlimited accounts, pair real
                               Baileys WhatsApp Web sessions, and inspect every query and log.
                             </p>
                             <div className="divide-y divide-zinc-200 dark:divide-zinc-800 text-sm">
@@ -1300,7 +1300,7 @@ export function LandingPage({
                           <div className="p-5 rounded-xl bg-[#DCFCE7]/60 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 space-y-2 text-sm text-[#063724] dark:text-emerald-100">
                             <p>
                               Track total queries, received messages, sent replies, held drafts, and
-                              audit logs in real time under your Google account.
+                              audit logs in real time under your workspace.
                             </p>
                           </div>
                         </div>
@@ -1562,7 +1562,7 @@ export function LandingPage({
                   <span className="font-serif-accent shimmer-text-emerald">Personal</span> WhatsApp?
                 </h2>
                 <p className="mt-4 text-[15px] leading-relaxed text-zinc-600 dark:text-zinc-300">
-                  Sign in with Google to create unlimited VibeAgent accounts, pair your phone via
+                  Open your VibeAgent workspace to create unlimited accounts, pair your phone via
                   real Baileys QR code, and manage every contact &amp; group rule.
                 </p>
                 <div className="mt-8 flex flex-wrap items-center justify-center gap-4">
